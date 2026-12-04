@@ -1,0 +1,299 @@
+#if (UNITY_MINIGAME || WEIXINMINIGAME || UNITY_WEIXINMINIGAME || TUANJIE_WEIXINMINIGAME || MINIGAME_SUBPLATFORM_WEIXIN) && !UNITY_EDITOR
+#define GP_PUBLISH_WX
+#endif
+using System;
+using System.Collections;
+using System.Text;
+using UnityEngine;
+using UnityEngine.Networking;
+#if GP_PUBLISH_WX
+using WeChatWASM;
+#endif
+
+namespace Gp.PublishSdk
+{
+    /// <summary>
+    /// Unity / 团结引擎发行统一登录主路径客户端（PublishAuthClient）。
+    ///
+    /// 架构红线：
+    /// 1. 仅对接独立无状态高可靠云函数 `publish-auth`，绝不依赖旁路经分系统 `game-analysis`；
+    /// 2. 客户端不含 AppSecret，服务端不下发 session_key；
+    /// 3. 拿到 OpenID / UnionID 后，由上层业务按需异步喂给经分埋点与 GameManage 旁路。
+    /// </summary>
+    public sealed class PublishAuthClient : MonoBehaviour
+    {
+        [Serializable]
+        sealed class LoginRequest
+        {
+            public string game_key;
+            public string platform;
+            public string code;
+            public string anon_id;
+        }
+
+        [Serializable]
+        sealed class LoginResponse
+        {
+            public bool ok;
+            public int schema_version;
+            public string game_key;
+            public string platform;
+            public string user_id;
+            public string open_id;
+            public string union_id;
+            public string anonymous_open_id;
+            public bool union_ready;
+            public string token;
+            public long expires_at;
+            public int ttl_sec;
+            public long server_time;
+            public string code;
+            public string error;
+        }
+
+        static PublishAuthClient _it;
+        static string _gameKey = "";
+        static string _authBaseUrl = PublishAuthDefaults.DefaultAuthBaseUrl;
+        static int _timeoutSec = PublishAuthDefaults.DefaultTimeoutSec;
+        static PublishSession _session;
+        static bool _loggingIn;
+        static string _lastError = "";
+
+        public static event Action<PublishSession> SessionChanged;
+
+        public static PublishSession Session => _session;
+        public static string UserId => _session != null ? _session.userId : "";
+        public static string OpenId => _session != null ? _session.openId : "";
+        public static string UnionId => _session != null ? _session.unionId : "";
+        public static string Token => _session != null ? _session.token : "";
+        public static bool UnionReady => _session != null && !string.IsNullOrEmpty(_session.unionId);
+        public static bool LoggingIn => _loggingIn;
+        public static string LastError => _lastError;
+
+        static PublishAuthClient It
+        {
+            get
+            {
+                if (_it != null) return _it;
+                var go = new GameObject("GpPublishAuth");
+                DontDestroyOnLoad(go);
+                _it = go.AddComponent<PublishAuthClient>();
+                return _it;
+            }
+        }
+
+        public static void Init(
+            string gameKey,
+            string authBaseUrl = PublishAuthDefaults.DefaultAuthBaseUrl,
+            int timeoutSec = PublishAuthDefaults.DefaultTimeoutSec)
+        {
+            _gameKey = (gameKey ?? "").Trim();
+            _authBaseUrl = string.IsNullOrEmpty(authBaseUrl)
+                ? PublishAuthDefaults.DefaultAuthBaseUrl
+                : authBaseUrl.TrimEnd('/');
+            _timeoutSec = Math.Max(3, timeoutSec);
+            _ = It;
+            _session = LoadCachedSession();
+        }
+
+        public static void Login(Action<PublishSession, string> done = null, bool forceRefresh = false)
+        {
+            if (string.IsNullOrEmpty(_gameKey))
+            {
+                done?.Invoke(null, "PublishAuthClient.Init(gameKey) must be called first");
+                return;
+            }
+            It.StartCoroutine(It.LoginRoutine(forceRefresh, done));
+        }
+
+        public static void ClearSession()
+        {
+            _session = null;
+            if (!string.IsNullOrEmpty(_gameKey))
+            {
+                PlayerPrefs.DeleteKey(SessionPrefKey());
+            }
+            SessionChanged?.Invoke(null);
+        }
+
+        IEnumerator LoginRoutine(bool forceRefresh, Action<PublishSession, string> done)
+        {
+            long now = NowMs();
+            if (!forceRefresh && _session != null && _session.IsValid(now))
+            {
+                done?.Invoke(_session, null);
+                yield break;
+            }
+
+            if (_loggingIn)
+            {
+                while (_loggingIn) yield return null;
+                done?.Invoke(_session, string.IsNullOrEmpty(_lastError) ? null : _lastError);
+                yield break;
+            }
+
+            _loggingIn = true;
+            _lastError = "";
+
+            string err = null;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                if (attempt > 0) yield return new WaitForSecondsRealtime(1f);
+                err = null;
+                yield return LoginOnce(e => err = e);
+                if (err == null && _session != null)
+                {
+                    _loggingIn = false;
+                    done?.Invoke(_session, null);
+                    yield break;
+                }
+            }
+
+            _lastError = err ?? "login failed";
+            _loggingIn = false;
+            done?.Invoke(null, _lastError);
+        }
+
+        IEnumerator LoginOnce(Action<string> done)
+        {
+            string platform = DetectPlatform();
+            var reqObj = new LoginRequest
+            {
+                game_key = _gameKey,
+                platform = platform,
+            };
+
+            if (platform == "wechat")
+            {
+                string code = null, fail = null;
+                bool back = false;
+                WxLogin(c => { code = c; back = true; }, e => { fail = e; back = true; });
+                float until = Time.realtimeSinceStartup + _timeoutSec;
+                while (!back && Time.realtimeSinceStartup < until) yield return null;
+                if (string.IsNullOrEmpty(code))
+                {
+                    done("wx.login failed: " + (fail ?? "timeout"));
+                    yield break;
+                }
+                reqObj.code = code;
+            }
+            else
+            {
+                reqObj.anon_id = LoadOrCreateAnonId();
+            }
+
+            long status = 0;
+            string text = null;
+            string netErr = null;
+            string url = _authBaseUrl + "/v1/auth/login";
+
+            using (var req = new UnityWebRequest(url, "POST"))
+            {
+                req.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(JsonUtility.ToJson(reqObj)));
+                req.downloadHandler = new DownloadHandlerBuffer();
+                req.SetRequestHeader("Content-Type", "application/json");
+                req.timeout = _timeoutSec;
+                yield return req.SendWebRequest();
+                status = req.responseCode;
+                text = req.downloadHandler != null ? req.downloadHandler.text : null;
+                netErr = req.error;
+            }
+
+            LoginResponse reply = null;
+            if (!string.IsNullOrEmpty(text))
+            {
+                try { reply = JsonUtility.FromJson<LoginResponse>(text); }
+                catch (Exception) { reply = null; }
+            }
+
+            if (status != 200 || reply == null || !reply.ok || string.IsNullOrEmpty(reply.open_id) || string.IsNullOrEmpty(reply.user_id))
+            {
+                string msg = reply != null && !string.IsNullOrEmpty(reply.error)
+                    ? reply.error
+                    : (status == 0 && !string.IsNullOrEmpty(netErr) ? netErr : "HTTP " + status);
+                done(msg);
+                yield break;
+            }
+
+            _session = new PublishSession
+            {
+                gameKey = string.IsNullOrEmpty(reply.game_key) ? _gameKey : reply.game_key,
+                platform = string.IsNullOrEmpty(reply.platform) ? platform : reply.platform,
+                userId = reply.user_id,
+                openId = reply.open_id,
+                unionId = reply.union_id ?? "",
+                anonymousOpenId = reply.anonymous_open_id ?? "",
+                unionReady = reply.union_ready || !string.IsNullOrEmpty(reply.union_id),
+                token = reply.token ?? "",
+                expiresAt = reply.expires_at,
+                ttlSec = reply.ttl_sec,
+                serverTime = reply.server_time,
+            };
+
+            try
+            {
+                PlayerPrefs.SetString(SessionPrefKey(), JsonUtility.ToJson(_session));
+                PlayerPrefs.Save();
+            }
+            catch (Exception) { }
+
+            SessionChanged?.Invoke(_session);
+            done(null);
+        }
+
+        static PublishSession LoadCachedSession()
+        {
+            if (string.IsNullOrEmpty(_gameKey)) return null;
+            string raw = PlayerPrefs.GetString(SessionPrefKey(), "");
+            if (string.IsNullOrEmpty(raw)) return null;
+            try
+            {
+                var s = JsonUtility.FromJson<PublishSession>(raw);
+                if (s == null || s.gameKey != _gameKey || s.platform != DetectPlatform()) return null;
+                return s.IsValid(NowMs()) ? s : null;
+            }
+            catch (Exception) { return null; }
+        }
+
+        static string SessionPrefKey() => $"gp_publish_auth_{_gameKey}_{DetectPlatform()}";
+        static string AnonPrefKey() => $"gp_publish_anon_{_gameKey}";
+
+        static string LoadOrCreateAnonId()
+        {
+            string id = PlayerPrefs.GetString(AnonPrefKey(), "");
+            if (!string.IsNullOrEmpty(id)) return id;
+            id = "anon_" + NowMs().ToString("x") + "_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            PlayerPrefs.SetString(AnonPrefKey(), id);
+            PlayerPrefs.Save();
+            return id;
+        }
+
+        static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+        static string DetectPlatform()
+        {
+#if GP_PUBLISH_WX
+            return "wechat";
+#else
+            return "anon";
+#endif
+        }
+
+        static void WxLogin(Action<string> ok, Action<string> fail)
+        {
+#if GP_PUBLISH_WX
+            try
+            {
+                WX.Login(new LoginOption
+                {
+                    success = r => ok(r != null ? r.code : null),
+                    fail = e => fail(e != null && !string.IsNullOrEmpty(e.errMsg) ? e.errMsg : "wx.login fail"),
+                });
+            }
+            catch (Exception e) { fail(e.Message); }
+#else
+            fail("not wechat minigame runtime");
+#endif
+        }
+    }
+}

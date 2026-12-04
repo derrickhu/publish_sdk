@@ -1,0 +1,7 @@
+{
+  "name": "com.gp.publish-sdk",
+  "version": "0.1.0",
+  "displayName": "GP Publish SDK",
+  "description": "多平台游戏发行统一 SDK（高可靠登录主路径，支持微信/抖音/快手与 UnionID，预留支付扩展）",
+  "unity": "2022.3"
+}

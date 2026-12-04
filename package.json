@@ -1,0 +1,13 @@
+{
+  "name": "@gp/publish-sdk-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "description": "多平台游戏发行基础设施 SDK（高可靠登录主路径，预留支付等发行能力）",
+  "scripts": {
+    "test:auth": "node --test cloudfunctions/publish-auth/test/*.test.js",
+    "test": "npm run test:auth"
+  },
+  "engines": {
+    "node": ">=18.15.0"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "publish-auth",
+  "version": "1.0.0",
+  "private": true,
+  "description": "发行统一登录高可靠无状态云函数（Node 18+ 零运行时依赖，与 game-analysis 旁路物理隔离）",
+  "main": "index.js",
+  "engines": {
+    "node": ">=18.15.0"
+  }
+}
