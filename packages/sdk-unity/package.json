@@ -1,7 +1,7 @@
 {
   "name": "com.gp.publish-sdk",
-  "version": "0.1.0",
-  "displayName": "GP Publish SDK",
-  "description": "多平台游戏发行统一 SDK（高可靠登录主路径，支持微信/抖音/快手与 UnionID，预留支付扩展）",
+  "version": "0.4.0",
+  "displayName": "GP Publish SDK (Minigame Base Kit)",
+  "description": "工作室统一小游戏基础能力底座 UPM 包：高可靠统一登录主路径（publish-auth）、主备双槽本地与云存档基础、经分埋点（analytics-ingest）、旁路远程 GM/短码/6位认领码（GameManage v1）、微信官方隐私门/剪贴板/防穿透原生按钮与合规常量。",
   "unity": "2022.3"
 }

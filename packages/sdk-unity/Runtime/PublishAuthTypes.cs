@@ -4,9 +4,13 @@ namespace Gp.PublishSdk
 {
     public static class PublishAuthDefaults
     {
-        /// <summary>独立高可靠 publish-auth 云函数地址（与 game-analysis 旁路彻底隔离）。</summary>
+        /// <summary>独立高可靠 publish-auth 云函数地址（主域名采用工作室统一 request 合法域名 *.service.tcloudbase.com）。</summary>
         public const string DefaultAuthBaseUrl =
-            "https://rosa-env-d7grf78r5dbd37323-1414200063.ap-shanghai.app.tcloudbase.com/publish-auth";
+            PublishSdkConfig.DefaultCloudBaseOrigin + PublishSdkConfig.PublishAuthBasePath;
+
+        /// <summary>CloudBase 默认 HTTP 域名兜底（仅在主域名被域名校验拦截或底层不可达 status == 0 时回退）。</summary>
+        public const string FallbackAuthBaseUrl =
+            PublishSdkConfig.FallbackCloudBaseOrigin + PublishSdkConfig.PublishAuthBasePath;
 
         public const int DefaultTimeoutSec = 10;
         public const long DefaultRefreshBufferMs = 60000L;

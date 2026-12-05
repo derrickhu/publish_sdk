@@ -1,0 +1,654 @@
+import {
+  ANALYTICS_INGEST_PATH,
+  CloudBaseHttpClient,
+  PUBLISH_SDK_VERSION,
+} from '../core/CloudBaseClient';
+import { resolveAppVersion } from '../compliance/WxCompliance';
+import {
+  collectMiniGameDeviceInfo,
+  installMiniGameErrorListener,
+  readMiniGameLaunchOptions,
+  refreshMiniGameNetworkType,
+  resolveDeviceTier,
+  type MiniGameLaunchOptionsSnapshot,
+} from '../adapters/minigame';
+import type { PublishStorageAdapter, PublishTransportAdapter } from '../types';
+
+export type AnalyticsEnv = 'release' | 'trial' | 'develop' | 'devtools' | 'local';
+
+export interface PublishAnalyticsOptions {
+  gameKey: string;
+  platform: string;
+  appVersion?: string;
+  /** 可选覆盖环境标识；未传时自动探测 devtools / release / trial / develop / local */
+  env?: AnalyticsEnv;
+  storage: PublishStorageAdapter;
+  transport: PublishTransportAdapter;
+  primaryOrigin?: string;
+  fallbackOrigin?: string;
+  /** 是否在 init 时自动捕获启动归因触点（默认 true，向后兼容且零入侵开启全游归因） */
+  autoCaptureAttribution?: boolean;
+  /** 是否自动刷新网络类型（默认 true） */
+  autoRefreshNetwork?: boolean;
+  device?: {
+    brand?: string;
+    model?: string;
+    system?: string;
+    sdk_version?: string;
+    screen_w?: number;
+    screen_h?: number;
+    network?: string;
+    benchmark_level?: number;
+    device_tier?: 'low' | 'mid' | 'high' | 'unknown';
+  };
+}
+
+export interface AnalyticsEnvelope {
+  event_id: string;
+  event_name: string;
+  event_ts: number;
+  game_key: string;
+  app_version: string;
+  sdk_version: string;
+  platform: string;
+  env: AnalyticsEnv;
+  user_id: string;
+  anonymous_id: string;
+  session_id: string;
+  session_seq: number;
+  device: Record<string, unknown>;
+  params: Record<string, unknown>;
+}
+
+export interface AttributionTouchpointInfo {
+  provider: string;
+  channel: string;
+  campaign_id: string;
+  adgroup_id: string;
+  creative_id: string;
+  click_id: string;
+  gdt_vid: string;
+  launch_scene: string;
+  referrer_app_id: string;
+  inviter_id: string;
+  share_scene: string;
+  match_source: string;
+  is_first_touch: boolean;
+}
+
+const PENDING_KEY = '__gp_analytics_pending__';
+const DEAD_LETTER_KEY = '__gp_analytics_dead_letter__';
+const ANON_ID_KEY = '__gp_analytics_anonymous_id__';
+const FIRST_TOUCH_KEY = '__gp_analytics_first_touch_done__';
+const MAX_QUEUE = 500;
+const MAX_BATCH = 50;
+const MAX_SESSION_DURATION_MS = 86_400_000;
+const MAX_ERRORS_PER_SESSION = 10;
+const BURST_WINDOW_MS = 10_000;
+const MAX_SAME_EVENT_PER_WINDOW = 30;
+const UNTHROTTLED_EVENTS = new Set([
+  'session_start',
+  'session_end',
+  'login',
+  'attribution_touchpoint',
+  'ad_entry_show',
+  'ad_request',
+  'ad_show',
+  'ad_close',
+  'ad_error',
+  'purchase_complete',
+]);
+
+function randomId(): string {
+  return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function cleanStr(val: unknown, maxLen = 128): string {
+  if (val === undefined || val === null) return '';
+  const s = String(val).trim();
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+function parseWeixinAdInfo(raw: string): { aid: string; traceId: string } {
+  if (!raw) return { aid: '', traceId: '' };
+  const parts = raw.split('.');
+  return {
+    aid: cleanStr(parts[0] || '', 64),
+    traceId: cleanStr(parts[1] || '', 128),
+  };
+}
+
+export function resolveAttributionFromLaunch(
+  launch: MiniGameLaunchOptionsSnapshot | null | undefined,
+  isFirstTouch: boolean,
+): AttributionTouchpointInfo {
+  const query = (launch && launch.query) || {};
+  const launchScene = cleanStr(launch?.scene, 32);
+  const referrerAppId = cleanStr(launch?.referrerInfo?.appId, 64);
+
+  const gdtVid = cleanStr(query.gdt_vid || query.qz_gdt, 128);
+  const wxAdInfo = parseWeixinAdInfo(cleanStr(query.weixinadinfo, 256));
+  const clickId = cleanStr(query.click_id || query.clickid || query.qz_gdt || wxAdInfo.traceId, 128);
+  const campaignId = cleanStr(query.campaign_id || query.utm_campaign || query.aid || wxAdInfo.aid, 64);
+  const adgroupId = cleanStr(query.adgroup_id || query.ad_group_id || query.adset_id, 64);
+  const creativeId = cleanStr(query.creative_id || query.utm_content || query.cid, 64);
+  const utmSource = cleanStr(query.utm_source || query.channel || query.source, 64);
+  const inviterId = cleanStr(query.inviter_id || query.from_uid || query.share_uid || query.inviter, 128);
+  const shareScene = cleanStr(query.share_scene || query.share_key, 64);
+
+  let provider = 'organic';
+  let channel = launchScene ? `scene_${launchScene}` : 'organic';
+  let matchSource = 'organic';
+
+  if (gdtVid || wxAdInfo.aid) {
+    provider = 'tencent_ads';
+    channel = utmSource || 'tencent_ads';
+    matchSource = gdtVid ? 'gdt_vid' : 'campaign_params';
+  } else if (clickId) {
+    provider = /douyin|tt|ocean|bytedance/i.test(utmSource) || Boolean(query.clickid) ? 'oceanengine' : 'tencent_ads';
+    channel = utmSource || provider;
+    matchSource = 'click_id';
+  } else if (campaignId || adgroupId || creativeId || utmSource) {
+    provider = utmSource || 'campaign';
+    channel = utmSource || 'campaign';
+    matchSource = query.utm_source || query.utm_campaign ? 'utm' : 'campaign_params';
+  } else if (inviterId || shareScene) {
+    provider = 'share';
+    channel = shareScene || 'share';
+    matchSource = 'share';
+  } else if (referrerAppId) {
+    provider = 'referrer_app';
+    channel = referrerAppId;
+    matchSource = 'referrer_app';
+  }
+
+  return {
+    provider,
+    channel,
+    campaign_id: campaignId,
+    adgroup_id: adgroupId,
+    creative_id: creativeId,
+    click_id: clickId,
+    gdt_vid: gdtVid,
+    launch_scene: launchScene,
+    referrer_app_id: referrerAppId,
+    inviter_id: inviterId,
+    share_scene: shareScene,
+    match_source: matchSource,
+    is_first_touch: isFirstTouch,
+  };
+}
+
+export class PublishAnalyticsClient {
+  private opts: PublishAnalyticsOptions | null = null;
+  private http: CloudBaseHttpClient | null = null;
+  private userId = '';
+  private anonymousId = '';
+  private sessionId = '';
+  private sessionSeq = 0;
+  private sessionStartTs = 0;
+  private bootStartTs = 0;
+  private resolvedVersion = '1.0.0';
+  private resolvedEnv: AnalyticsEnv = 'local';
+  private latestLaunchScene = '';
+  private dynamicNetwork = '';
+  private cachedAutoDevice = collectMiniGameDeviceInfo();
+  private abGroups: Record<string, string> = {};
+  private configVersion = '';
+  private reportedTutorialSteps = new Set<string>();
+  private reportedBootStages = new Set<string>();
+  private sessionErrorCount = 0;
+  private errorHookInstalled = false;
+  private burstCounts = new Map<string, { windowStart: number; count: number }>();
+  private queue: AnalyticsEnvelope[] = [];
+  private flushing = false;
+
+  init(opts: PublishAnalyticsOptions): void {
+    this.opts = opts;
+    this.http = new CloudBaseHttpClient(opts.transport, opts.primaryOrigin, opts.fallbackOrigin);
+    this.cachedAutoDevice = collectMiniGameDeviceInfo();
+
+    const verSnap = resolveAppVersion(opts.appVersion);
+    this.resolvedVersion = verSnap.rawVersion;
+    if (opts.env) {
+      this.resolvedEnv = opts.env;
+    } else if (this.cachedAutoDevice.is_devtools || opts.platform === 'devtools') {
+      this.resolvedEnv = 'devtools';
+    } else {
+      this.resolvedEnv = verSnap.envVersion;
+    }
+
+    const cachedAnon = opts.storage.get(ANON_ID_KEY);
+    if (cachedAnon && cachedAnon.length >= 8) {
+      this.anonymousId = cachedAnon;
+    } else {
+      this.anonymousId = `anon_${randomId()}`;
+      opts.storage.set(ANON_ID_KEY, this.anonymousId);
+    }
+
+    const now = Date.now();
+    this.sessionId = randomId();
+    this.sessionSeq = 0;
+    this.sessionStartTs = now;
+    this.bootStartTs = now;
+    this.reportedTutorialSteps.clear();
+    this.reportedBootStages.clear();
+    this.sessionErrorCount = 0;
+    this.burstCounts.clear();
+    this.dynamicNetwork = opts.device?.network && opts.device.network !== 'unknown' ? opts.device.network : '';
+
+    this.restoreQueues();
+
+    if (opts.autoRefreshNetwork !== false) {
+      refreshMiniGameNetworkType((nt) => {
+        if (nt) this.dynamicNetwork = nt;
+      });
+    }
+
+    if (opts.autoCaptureAttribution !== false) {
+      const launch = readMiniGameLaunchOptions();
+      if (launch) {
+        this.captureLaunchAttribution(launch, false);
+      }
+    }
+  }
+
+  getPendingCount(): number {
+    return this.queue.length;
+  }
+
+  getResolvedEnv(): AnalyticsEnv {
+    return this.resolvedEnv;
+  }
+
+  getResolvedVersion(): string {
+    return this.resolvedVersion;
+  }
+
+  setAbGroups(groups: Record<string, string>): void {
+    this.abGroups = { ...(groups || {}) };
+  }
+
+  setConfigVersion(version: string): void {
+    this.configVersion = cleanStr(version, 64);
+  }
+
+  setUserId(userId: string, opts?: { trackLogin?: boolean }): void {
+    const prev = this.userId;
+    this.userId = userId || '';
+    if (this.userId && !prev && opts?.trackLogin !== false) {
+      this.track('login', { from_anonymous: true });
+    }
+  }
+
+  /**
+   * 捕获并上报启动/回流归因触点（1:1 兼容 game-analysis attribution.ts）。
+   * 买量上线前先在底座铺齐，确保全游戏自动识别腾讯广告、巨量引擎、分享裂变与小程序场景值。
+   */
+  captureLaunchAttribution(
+    launchOptions?: MiniGameLaunchOptionsSnapshot | null,
+    isReengagement = false,
+  ): AttributionTouchpointInfo | null {
+    if (!this.opts) return null;
+    const launch = launchOptions ?? readMiniGameLaunchOptions();
+    if (!launch) return null;
+
+    const alreadyHasFirstTouch = Boolean(this.opts.storage.get(FIRST_TOUCH_KEY));
+    const isFirstTouch = !isReengagement && !alreadyHasFirstTouch;
+    const info = resolveAttributionFromLaunch(launch, isFirstTouch);
+    if (info.launch_scene) {
+      this.latestLaunchScene = info.launch_scene;
+    }
+    if (isFirstTouch) {
+      this.opts.storage.set(FIRST_TOUCH_KEY, String(Date.now()));
+    }
+
+    const params: Record<string, unknown> = {
+      provider: info.provider,
+      channel: info.channel,
+      launch_scene: info.launch_scene,
+      match_source: info.match_source,
+      is_first_touch: info.is_first_touch,
+      touch_source: isReengagement ? 'app_show' : 'app_launch',
+    };
+    if (info.campaign_id) params.campaign_id = info.campaign_id;
+    if (info.adgroup_id) params.adgroup_id = info.adgroup_id;
+    if (info.creative_id) params.creative_id = info.creative_id;
+    if (info.click_id) params.click_id = info.click_id;
+    if (info.gdt_vid) params.gdt_vid = info.gdt_vid;
+    if (info.referrer_app_id) params.referrer_app_id = info.referrer_app_id;
+    if (info.inviter_id) params.inviter_id = info.inviter_id;
+    if (info.share_scene) params.share_scene = info.share_scene;
+
+    this.track('attribution_touchpoint', params);
+    return info;
+  }
+
+  track(eventName: string, params: Record<string, unknown> = {}): void {
+    if (!this.opts || !eventName) return;
+    if (!this.allowBurst(eventName)) return;
+
+    const mergedParams: Record<string, unknown> = { ...params };
+    if (this.resolvedEnv && mergedParams._env === undefined) {
+      mergedParams._env = this.resolvedEnv;
+    }
+    if (this.configVersion && mergedParams.config_version === undefined) {
+      mergedParams.config_version = this.configVersion;
+    }
+    if (Object.keys(this.abGroups).length > 0 && mergedParams.ab_groups === undefined) {
+      mergedParams.ab_groups = Object.entries(this.abGroups)
+        .map(([k, v]) => `${k}:${v}`)
+        .join(',');
+    }
+
+    const optDev = this.opts.device;
+    const bm = optDev?.benchmark_level ?? this.cachedAutoDevice.benchmark_level;
+    const tier = optDev?.device_tier ?? resolveDeviceTier(bm);
+    const network =
+      (this.dynamicNetwork && this.dynamicNetwork !== 'unknown' ? this.dynamicNetwork : '') ||
+      (optDev?.network && optDev.network !== 'unknown' ? optDev.network : '') ||
+      this.cachedAutoDevice.network ||
+      'unknown';
+
+    const env: AnalyticsEnvelope = {
+      event_id: randomId(),
+      event_name: eventName,
+      event_ts: Date.now(),
+      game_key: this.opts.gameKey,
+      app_version: this.resolvedVersion,
+      sdk_version: PUBLISH_SDK_VERSION,
+      platform: this.opts.platform,
+      env: this.resolvedEnv,
+      user_id: this.userId,
+      anonymous_id: this.anonymousId,
+      session_id: this.sessionId,
+      session_seq: ++this.sessionSeq,
+      device: {
+        brand: optDev?.brand || this.cachedAutoDevice.brand || '',
+        model: optDev?.model || this.cachedAutoDevice.model || '',
+        system: optDev?.system || this.cachedAutoDevice.system || '',
+        sdk_version: optDev?.sdk_version || this.cachedAutoDevice.sdk_version || '',
+        screen_w: optDev?.screen_w || this.cachedAutoDevice.screen_w || 0,
+        screen_h: optDev?.screen_h || this.cachedAutoDevice.screen_h || 0,
+        network,
+        benchmark_level: bm,
+        device_tier: tier,
+      },
+      params: mergedParams,
+    };
+    if (this.queue.length >= MAX_QUEUE) this.queue.shift();
+    this.queue.push(env);
+  }
+
+  trackSessionStart(entry = 'main_boot', cloudSyncStatus = 'unknown'): void {
+    this.sessionStartTs = Date.now();
+    const params: Record<string, unknown> = {
+      entry,
+      with_user_id: Boolean(this.userId),
+      cloud_sync_status: cloudSyncStatus,
+    };
+    if (this.latestLaunchScene) params.launch_scene = this.latestLaunchScene;
+    this.track('session_start', params);
+  }
+
+  trackSessionEnd(reason = 'app-hide', durationMs?: number): void {
+    const rawDuration =
+      typeof durationMs === 'number' && Number.isFinite(durationMs)
+        ? durationMs
+        : this.sessionStartTs > 0
+          ? Date.now() - this.sessionStartTs
+          : 0;
+    const safeDuration = Math.max(0, Math.min(MAX_SESSION_DURATION_MS, Math.round(rawDuration)));
+    this.track('session_end', {
+      reason,
+      duration_ms: safeDuration,
+    });
+    this.persistQueue();
+  }
+
+  trackAppShow(backgroundMs: number, launchOptions?: MiniGameLaunchOptionsSnapshot | null): void {
+    this.sessionStartTs = Date.now();
+    this.track('app_show', {
+      from_background: true,
+      background_ms: Math.max(0, Math.round(backgroundMs || 0)),
+    });
+    if (launchOptions) {
+      const info = resolveAttributionFromLaunch(launchOptions, false);
+      if (info.provider !== 'organic' || info.launch_scene) {
+        this.captureLaunchAttribution(launchOptions, true);
+      }
+    }
+  }
+
+  /** 首屏启动加载 6 步漏斗：boot_start / pkg_loaded / cdn_ready / first_frame / login_ok / home_ready */
+  trackBootMilestone(stage: string, elapsedMs?: number, extra: Record<string, unknown> = {}): void {
+    const key = cleanStr(stage, 48);
+    if (!key || this.reportedBootStages.has(key)) return;
+    this.reportedBootStages.add(key);
+    const ms =
+      typeof elapsedMs === 'number' && Number.isFinite(elapsedMs)
+        ? Math.max(0, Math.round(elapsedMs))
+        : Math.max(0, Date.now() - (this.bootStartTs || Date.now()));
+    this.track('boot_milestone', {
+      stage: key,
+      elapsed_ms: ms,
+      ...extra,
+    });
+  }
+
+  /** 标准新手引导步点，默认同会话按 step_id 去重（防止类似 jiancai 重复刷屏 2.6 万次） */
+  trackTutorialStep(stepId: string, extra: Record<string, unknown> = {}, dedupeOnce = true): void {
+    const id = cleanStr(stepId, 64);
+    if (!id) return;
+    if (dedupeOnce && this.reportedTutorialSteps.has(id)) return;
+    if (dedupeOnce) this.reportedTutorialSteps.add(id);
+    this.track('tutorial_step', { step_id: id, ...extra });
+  }
+
+  trackAdEntryShow(scene: string, adType = 'rewarded', extra: Record<string, unknown> = {}): void {
+    this.track('ad_entry_show', { scene: scene || 'unknown', ad_type: adType || 'rewarded', ...extra });
+  }
+
+  trackAdRequest(scene: string, adType = 'rewarded', adUnitId = '', extra: Record<string, unknown> = {}): void {
+    this.track('ad_request', {
+      scene: scene || 'unknown',
+      ad_type: adType || 'rewarded',
+      ...(adUnitId ? { ad_unit_id: adUnitId } : {}),
+      ...extra,
+    });
+  }
+
+  trackAdShow(scene: string, adType = 'rewarded', adUnitId = '', extra: Record<string, unknown> = {}): void {
+    this.track('ad_show', {
+      scene: scene || 'unknown',
+      ad_type: adType || 'rewarded',
+      ...(adUnitId ? { ad_unit_id: adUnitId } : {}),
+      ...extra,
+    });
+  }
+
+  trackAdClose(
+    scene: string,
+    completed: boolean,
+    adType = 'rewarded',
+    adUnitId = '',
+    extra: Record<string, unknown> = {},
+  ): void {
+    this.track('ad_close', {
+      scene: scene || 'unknown',
+      ad_type: adType || 'rewarded',
+      completed: Boolean(completed),
+      ...(adUnitId ? { ad_unit_id: adUnitId } : {}),
+      ...extra,
+    });
+  }
+
+  trackAdError(
+    scene: string,
+    errCode: number,
+    errMsg: string,
+    adType = 'rewarded',
+    adUnitId = '',
+    extra: Record<string, unknown> = {},
+  ): void {
+    this.track('ad_error', {
+      scene: scene || 'unknown',
+      ad_type: adType || 'rewarded',
+      err_code: Number.isFinite(errCode) ? errCode : -1,
+      err_msg: cleanStr(errMsg || 'unknown', 240),
+      ...(adUnitId ? { ad_unit_id: adUnitId } : {}),
+      ...extra,
+    });
+  }
+
+  trackLevelStart(levelId: string | number, extra: Record<string, unknown> = {}): void {
+    this.track('level_start', { level_id: String(levelId), ...extra });
+  }
+
+  trackLevelClear(levelId: string | number, durationMs = 0, extra: Record<string, unknown> = {}): void {
+    this.track('level_clear', {
+      level_id: String(levelId),
+      duration_ms: Math.max(0, Math.round(durationMs || 0)),
+      ...extra,
+    });
+  }
+
+  trackLevelFail(levelId: string | number, reason = 'fail', durationMs = 0, extra: Record<string, unknown> = {}): void {
+    this.track('level_fail', {
+      level_id: String(levelId),
+      reason: cleanStr(reason || 'fail', 64),
+      duration_ms: Math.max(0, Math.round(durationMs || 0)),
+      ...extra,
+    });
+  }
+
+  /** 核心经济产销账本事件（delta > 0 为产出 source，delta < 0 为消耗 sink） */
+  trackCurrencyChange(
+    currency: string,
+    delta: number,
+    balanceAfter: number,
+    reason: string,
+    extra: Record<string, unknown> = {},
+  ): void {
+    if (!currency || !Number.isFinite(delta) || delta === 0) return;
+    this.track('currency_change', {
+      currency: cleanStr(currency, 32),
+      delta,
+      direction: delta > 0 ? 'source' : 'sink',
+      balance_after: Number.isFinite(balanceAfter) ? balanceAfter : 0,
+      reason: cleanStr(reason || 'unknown', 64),
+      ...extra,
+    });
+  }
+
+  /** 混变/IAP 支付完成事件（预埋打通 cohort_ltv.iap_revenue_cny） */
+  trackPurchaseComplete(
+    orderId: string,
+    productId: string,
+    amountCny: number,
+    currency = 'CNY',
+    extra: Record<string, unknown> = {},
+  ): void {
+    if (!orderId || !Number.isFinite(amountCny) || amountCny <= 0) return;
+    this.track('purchase_complete', {
+      order_id: cleanStr(orderId, 64),
+      product_id: cleanStr(productId, 64),
+      amount_cny: Math.round(amountCny * 100) / 100,
+      currency: cleanStr(currency || 'CNY', 16),
+      ...extra,
+    });
+  }
+
+  trackShare(scene: string, extra: Record<string, unknown> = {}): void {
+    this.track('share_app_message', { scene: cleanStr(scene || 'default', 64), ...extra });
+  }
+
+  trackAppError(message: string, source = 'js', stack = ''): void {
+    if (this.sessionErrorCount >= MAX_ERRORS_PER_SESSION) return;
+    this.sessionErrorCount += 1;
+    this.track('app_error', {
+      err_msg: cleanStr(message || 'unknown', 240),
+      err_code: -1,
+      source: cleanStr(source || 'js', 32),
+      stack: cleanStr(stack || '', 480),
+    });
+  }
+
+  installGlobalErrorHook(): boolean {
+    if (this.errorHookInstalled) return true;
+    const hooked = installMiniGameErrorListener((msg, src, stack) => {
+      this.trackAppError(msg, src, stack);
+    });
+    if (hooked) this.errorHookInstalled = true;
+    return hooked;
+  }
+
+  async flush(): Promise<boolean> {
+    if (!this.opts || !this.http) return false;
+    const dead = this.loadList(DEAD_LETTER_KEY);
+    if (dead.length > 0) {
+      this.opts.storage.remove?.(DEAD_LETTER_KEY);
+      this.queue = [...dead, ...this.queue].slice(-MAX_QUEUE);
+    }
+    if (this.queue.length === 0 || this.flushing) return true;
+    this.flushing = true;
+    const batch = this.queue.splice(0, MAX_BATCH);
+    this.persistQueue();
+    try {
+      const res = await this.http.postPath(ANALYTICS_INGEST_PATH, { batch });
+      if (res.statusCode >= 200 && res.statusCode < 300) return true;
+      if (res.statusCode >= 400 && res.statusCode < 500) return false;
+    } catch {
+      // push to dead letter below
+    } finally {
+      this.flushing = false;
+    }
+    const existing = this.loadList(DEAD_LETTER_KEY);
+    const merged = [...existing, ...batch].slice(-MAX_QUEUE);
+    this.opts.storage.set(DEAD_LETTER_KEY, JSON.stringify(merged));
+    return false;
+  }
+
+  persistQueue(): void {
+    if (!this.opts) return;
+    if (this.queue.length === 0) {
+      this.opts.storage.remove?.(PENDING_KEY);
+      return;
+    }
+    this.opts.storage.set(PENDING_KEY, JSON.stringify(this.queue));
+  }
+
+  private allowBurst(eventName: string): boolean {
+    if (UNTHROTTLED_EVENTS.has(eventName)) return true;
+    const now = Date.now();
+    const bucket = this.burstCounts.get(eventName);
+    if (!bucket || now - bucket.windowStart >= BURST_WINDOW_MS) {
+      this.burstCounts.set(eventName, { windowStart: now, count: 1 });
+      return true;
+    }
+    if (bucket.count >= MAX_SAME_EVENT_PER_WINDOW) return false;
+    bucket.count += 1;
+    return true;
+  }
+
+  private restoreQueues(): void {
+    if (!this.opts) return;
+    const pending = this.loadList(PENDING_KEY);
+    const dead = this.loadList(DEAD_LETTER_KEY);
+    if (pending.length) this.opts.storage.remove?.(PENDING_KEY);
+    if (dead.length) this.opts.storage.remove?.(DEAD_LETTER_KEY);
+    this.queue = [...pending, ...dead].slice(-MAX_QUEUE);
+  }
+
+  private loadList(key: string): AnalyticsEnvelope[] {
+    if (!this.opts) return [];
+    const raw = this.opts.storage.get(key);
+    if (!raw) return [];
+    try {
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr : [];
+    } catch {
+      return [];
+    }
+  }
+}

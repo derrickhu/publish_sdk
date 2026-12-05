@@ -1,0 +1,258 @@
+import { describe, it, expect } from 'vitest';
+import {
+  CloudBaseHttpClient,
+  DEFAULT_CLOUDBASE_ORIGIN,
+  FALLBACK_CLOUDBASE_ORIGIN,
+  DualSlotStorage,
+  FiveTapTrigger,
+  GameManageClient,
+  HEALTH_GAME_NOTICE,
+  PublishAnalyticsClient,
+  PublishAuthClient,
+  WxPrivacyGate,
+  isPlaceholderWxNickname,
+  resolveAppVersion,
+  formatVersionFooter,
+  resolveAttributionFromLaunch,
+  type AnalyticsEnvelope,
+} from '../src/index';
+
+function createMemStorage() {
+  const map = new Map<string, string>();
+  return {
+    get: (k: string) => map.get(k) ?? null,
+    set: (k: string, v: string) => {
+      map.set(k, v);
+    },
+    remove: (k: string) => {
+      map.delete(k);
+    },
+    map,
+  };
+}
+
+describe('@gp/publish-sdk v0.2 unified base kit', () => {
+  it('CloudBaseHttpClient falls back ONLY on statusCode===0 and remembers active origin', async () => {
+    const urls: string[] = [];
+    const client = new CloudBaseHttpClient({
+      async request(opts) {
+        urls.push(opts.url);
+        if (opts.url.startsWith(DEFAULT_CLOUDBASE_ORIGIN)) {
+          return { statusCode: 0, data: null };
+        }
+        return { statusCode: 200, data: { ok: true } };
+      },
+    });
+    const r1 = await client.postPath('/ping', {});
+    expect(r1.statusCode).toBe(200);
+    expect(client.getActiveOrigin()).toBe(FALLBACK_CLOUDBASE_ORIGIN);
+    await client.postPath('/ping2', {});
+    expect(urls).toEqual([
+      `${DEFAULT_CLOUDBASE_ORIGIN}/ping`,
+      `${FALLBACK_CLOUDBASE_ORIGIN}/ping`,
+      `${FALLBACK_CLOUDBASE_ORIGIN}/ping2`,
+    ]);
+  });
+
+  it('DualSlotStorage rotates primary to backup and recovers from corrupt primary', () => {
+    const storage = createMemStorage();
+    DualSlotStorage.writeWithBackupRotation(storage, 'save', 'save_bak', '{"lv":1}');
+    DualSlotStorage.writeWithBackupRotation(storage, 'save', 'save_bak', '{"lv":2}');
+    expect(storage.get('save_bak')).toBe('{"lv":1}');
+    storage.set('save', '{corrupt');
+    expect(DualSlotStorage.readWithBackupFallback(storage, 'save', 'save_bak')).toBe('{"lv":1}');
+  });
+
+  it('PublishAnalyticsClient persists dead-letter on 5xx and retries on next flush', async () => {
+    const storage = createMemStorage();
+    let fail = true;
+    const sent: unknown[] = [];
+    const analytics = new PublishAnalyticsClient();
+    analytics.init({
+      gameKey: 'testGame',
+      platform: 'wechat',
+      storage,
+      transport: {
+        async request(opts) {
+          if (fail) return { statusCode: 503, data: null };
+          sent.push(opts.data);
+          return { statusCode: 200, data: { ok: true } };
+        },
+      },
+    });
+    analytics.setUserId('wx:u1');
+    analytics.trackSessionStart();
+    expect(await analytics.flush()).toBe(false);
+    expect(storage.get('__gp_analytics_dead_letter__')).toBeTruthy();
+
+    fail = false;
+    expect(await analytics.flush()).toBe(true);
+    expect(sent.length).toBe(1);
+    expect(storage.get('__gp_analytics_dead_letter__')).toBeNull();
+  });
+
+  it('GameManageClient enforces fail-closed dual-gate and 5-tap trigger + claim-code', async () => {
+    let dev = false;
+    const gm = new GameManageClient({
+      gameKey: 'testGame',
+      isDevtools: () => dev,
+      transport: {
+        async request(opts) {
+          if (opts.url.endsWith('/game-config')) {
+            return {
+              statusCode: 200,
+              data: {
+                ok: true,
+                ttl_sec: 120,
+                identity: { player_code: 'ABCD-2345', open_id: 'o1', union_id: 'u1', user_id: 'wx:o1' },
+                gm: { enabled: true, scope: 'global', matched_by: 'unionid', role: 'super', permissions: ['*'] },
+              },
+            };
+          }
+          return {
+            statusCode: 200,
+            data: { ok: true, claim_code: '654321', expires_in_sec: 300 },
+          };
+        },
+      },
+    });
+    expect(gm.isGmAllowed()).toBe(false);
+    expect(await gm.fetchGameConfig({ platform: 'wechat', userId: 'wx:o1', openId: 'o1', unionId: 'u1' })).toBe(true);
+    expect(gm.isGmAllowed()).toBe(true);
+    expect(gm.resolveNeutralPlayerId()).toBe('ABCD-2345');
+    const claim = await gm.requestClaimCode({ platform: 'wechat', userId: 'wx:o1', openId: 'o1', unionId: 'u1' });
+    expect(claim.ok).toBe(true);
+    expect(claim.claimCode).toBe('654321');
+
+    gm.clearRemote();
+    expect(gm.isGmAllowed()).toBe(false);
+    dev = true;
+    expect(gm.isGmAllowed()).toBe(true);
+
+    const trigger = new FiveTapTrigger(5, 3000);
+    for (let i = 0; i < 4; i++) expect(trigger.recordTap(1000 + i * 200)).toBe(false);
+    expect(trigger.recordTap(1800)).toBe(true);
+  });
+
+  it('Compliance helpers filter placeholder nickname, expose 48-char notice, and auto-pass privacy off wx', async () => {
+    expect(isPlaceholderWxNickname('微信用户')).toBe(true);
+    expect(isPlaceholderWxNickname('灵宠旅人')).toBe(false);
+    expect(HEALTH_GAME_NOTICE.replace(/[\n，。]/g, '').length).toBe(48);
+    const gate = new WxPrivacyGate();
+    expect(await gate.ensurePrivacy(true)).toBe(true);
+    expect(gate.isAgreed()).toBe(true);
+    expect(new PublishAuthClient()).toBeTruthy();
+  });
+
+  it('resolveAppVersion & formatVersionFooter unify build version with wx envVersion', () => {
+    const g = globalThis as unknown as { wx?: unknown };
+    const prevWx = g.wx;
+    try {
+      g.wx = undefined;
+      expect(resolveAppVersion('v1.0.3')).toMatchObject({
+        rawVersion: '1.0.3',
+        envVersion: 'local',
+        shortDisplay: 'v1.0.3',
+        display: 'v1.0.3',
+      });
+
+      g.wx = { getAccountInfoSync: () => ({ miniProgram: { envVersion: 'trial', version: '' } }) };
+      expect(formatVersionFooter('宋江别慌张', '1.0.3', 'ABCD1234')).toBe('宋江别慌张 v1.0.3 (体验版) · 短码 ABCD1234');
+
+      g.wx = { getAccountInfoSync: () => ({ miniProgram: { envVersion: 'release', version: '1.2.0' } }) };
+      expect(formatVersionFooter('宋江别慌张', '1.0.3')).toBe('宋江别慌张 v1.2.0');
+    } finally {
+      g.wx = prevWx;
+    }
+  });
+
+  it('PublishAnalyticsClient v0.4 captures attribution, real duration_ms, deduped tutorial_step, boot/economy/IAP/AB/env', async () => {
+    const storage = createMemStorage();
+    const batches: Array<{ batch: AnalyticsEnvelope[] }> = [];
+    const analytics = new PublishAnalyticsClient();
+    analytics.init({
+      gameKey: 'testGame',
+      platform: 'wechat',
+      appVersion: '2.3.1',
+      env: 'release',
+      autoCaptureAttribution: false,
+      autoRefreshNetwork: false,
+      storage,
+      transport: {
+        async request(opts) {
+          batches.push(opts.data as { batch: AnalyticsEnvelope[] });
+          return { statusCode: 200, data: { ok: true } };
+        },
+      },
+      device: { network: 'wifi', benchmark_level: 32 },
+    });
+
+    analytics.setAbGroups({ diff: 'hard_b' });
+    analytics.setConfigVersion('cfg_20261205');
+
+    const attr = analytics.captureLaunchAttribution({
+      scene: 1036,
+      query: { gdt_vid: 'vid_9988', campaign_id: 'cmp_1', creative_id: 'cr_7' },
+    });
+    expect(attr).toMatchObject({
+      provider: 'tencent_ads',
+      match_source: 'gdt_vid',
+      gdt_vid: 'vid_9988',
+      campaign_id: 'cmp_1',
+      creative_id: 'cr_7',
+      launch_scene: '1036',
+      is_first_touch: true,
+    });
+
+    const attr2 = analytics.captureLaunchAttribution({ scene: 1001, query: {} }, true);
+    expect(attr2?.is_first_touch).toBe(false);
+
+    analytics.setUserId('wx:u99');
+    analytics.trackBootMilestone('boot_start', 10);
+    analytics.trackBootMilestone('boot_start', 99); // deduped!
+    analytics.trackBootMilestone('home_ready', 1240);
+    analytics.trackSessionStart('main_boot', 'ok');
+    // Simulate repeated spam like jiancai tutorial_step('completed')
+    for (let i = 0; i < 20; i++) {
+      analytics.trackTutorialStep('completed');
+    }
+    analytics.trackCurrencyChange('gold', -500, 1200, 'upgrade_sword');
+    analytics.trackPurchaseComplete('ord_1', 'vip_monthly', 30);
+    analytics.trackSessionEnd('app-hide', 45_200);
+
+    expect(await analytics.flush()).toBe(true);
+    const events = batches[0].batch;
+    const byName = (n: string) => events.filter((e) => e.event_name === n);
+
+    expect(byName('attribution_touchpoint').length).toBe(2);
+    expect(byName('boot_milestone').length).toBe(2);
+    expect(byName('tutorial_step').length).toBe(1); // spam killed at SDK!
+    expect(byName('currency_change')[0].params).toMatchObject({
+      currency: 'gold',
+      delta: -500,
+      direction: 'sink',
+      balance_after: 1200,
+      reason: 'upgrade_sword',
+      ab_groups: 'diff:hard_b',
+      config_version: 'cfg_20261205',
+      _env: 'release',
+    });
+    expect(byName('purchase_complete')[0].params).toMatchObject({
+      order_id: 'ord_1',
+      product_id: 'vip_monthly',
+      amount_cny: 30,
+    });
+    expect(byName('session_end')[0].params).toMatchObject({
+      reason: 'app-hide',
+      duration_ms: 45200,
+    });
+    expect(events[0].app_version).toBe('2.3.1');
+    expect(events[0].env).toBe('release');
+    expect(events[0].device).toMatchObject({ network: 'wifi', benchmark_level: 32, device_tier: 'high' });
+
+    const dyAttr = resolveAttributionFromLaunch({ scene: 990001, query: { clickid: 'tt_clk_1', utm_source: 'oceanengine' } }, true);
+    expect(dyAttr).toMatchObject({ provider: 'oceanengine', match_source: 'click_id', click_id: 'tt_clk_1' });
+    const shareAttr = resolveAttributionFromLaunch({ scene: 1007, query: { inviter_id: 'wx:friend1', share_scene: 'revive' } }, true);
+    expect(shareAttr).toMatchObject({ provider: 'share', match_source: 'share', inviter_id: 'wx:friend1' });
+  });
+});

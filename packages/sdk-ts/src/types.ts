@@ -41,7 +41,7 @@ export interface PublishSession {
 }
 
 export interface PublishAuthInitOptions {
-  /** 独立高可靠 publish-auth 云函数地址，如 https://xxx.app.tcloudbase.com/publish-auth */
+  /** 独立高可靠 publish-auth 云函数地址，统一使用工作室已加白名单的 https://xxx.service.tcloudbase.com/publish-auth */
   authBaseUrl: string;
   gameKey: string;
   host: PublishHostLoginAdapter;

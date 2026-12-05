@@ -23,6 +23,148 @@ interface MiniGameGlobal {
   getStorageSync?: (key: string) => unknown;
   setStorageSync?: (key: string, value: string) => void;
   removeStorageSync?: (key: string) => void;
+  getSystemInfoSync?: () => {
+    brand?: string;
+    model?: string;
+    system?: string;
+    platform?: string;
+    SDKVersion?: string;
+    screenWidth?: number;
+    screenHeight?: number;
+    benchmarkLevel?: number;
+  };
+  getNetworkType?: (opts: {
+    success?: (res: { networkType?: string }) => void;
+    fail?: () => void;
+  }) => void;
+  getLaunchOptionsSync?: () => {
+    scene?: number | string;
+    query?: Record<string, string>;
+    referrerInfo?: { appId?: string; extraData?: Record<string, unknown> };
+  };
+  onError?: (cb: (err: unknown) => void) => void;
+}
+
+export interface MiniGameDeviceSnapshot {
+  brand: string;
+  model: string;
+  system: string;
+  sdk_version: string;
+  screen_w: number;
+  screen_h: number;
+  network: string;
+  benchmark_level: number;
+  device_tier: 'low' | 'mid' | 'high' | 'unknown';
+  is_devtools: boolean;
+}
+
+export interface MiniGameLaunchOptionsSnapshot {
+  scene?: number | string;
+  query?: Record<string, string>;
+  referrerInfo?: { appId?: string; extraData?: Record<string, unknown> };
+}
+
+export function resolveDeviceTier(benchmarkLevel?: number): 'low' | 'mid' | 'high' | 'unknown' {
+  if (typeof benchmarkLevel !== 'number' || !Number.isFinite(benchmarkLevel) || benchmarkLevel <= 0) {
+    return 'unknown';
+  }
+  if (benchmarkLevel < 15) return 'low';
+  if (benchmarkLevel < 30) return 'mid';
+  return 'high';
+}
+
+export function collectMiniGameDeviceInfo(): MiniGameDeviceSnapshot {
+  const { api } = detectPublishPlatform();
+  const base: MiniGameDeviceSnapshot = {
+    brand: '',
+    model: '',
+    system: '',
+    sdk_version: '',
+    screen_w: 0,
+    screen_h: 0,
+    network: 'unknown',
+    benchmark_level: -1,
+    device_tier: 'unknown',
+    is_devtools: false,
+  };
+  try {
+    if (api && typeof api.getSystemInfoSync === 'function') {
+      const info = api.getSystemInfoSync();
+      if (info) {
+        const bm = typeof info.benchmarkLevel === 'number' && Number.isFinite(info.benchmarkLevel) ? info.benchmarkLevel : -1;
+        base.brand = String(info.brand || '');
+        base.model = String(info.model || '');
+        base.system = String(info.system || '');
+        base.sdk_version = String(info.SDKVersion || '');
+        base.screen_w = Number(info.screenWidth) || 0;
+        base.screen_h = Number(info.screenHeight) || 0;
+        base.benchmark_level = bm;
+        base.device_tier = resolveDeviceTier(bm);
+        base.is_devtools = String(info.platform || '').toLowerCase() === 'devtools';
+      }
+    }
+  } catch {
+    // ignore host errors
+  }
+  return base;
+}
+
+export function refreshMiniGameNetworkType(onNetwork: (networkType: string) => void): void {
+  const { api } = detectPublishPlatform();
+  try {
+    if (api && typeof api.getNetworkType === 'function') {
+      api.getNetworkType({
+        success: (res) => {
+          const nt = String(res?.networkType || '').trim().toLowerCase();
+          if (nt) onNetwork(nt);
+        },
+        fail: () => {
+          // ignore
+        },
+      });
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function readMiniGameLaunchOptions(): MiniGameLaunchOptionsSnapshot | null {
+  const { api } = detectPublishPlatform();
+  try {
+    if (api && typeof api.getLaunchOptionsSync === 'function') {
+      const raw = api.getLaunchOptionsSync();
+      if (raw && typeof raw === 'object') {
+        return {
+          scene: raw.scene,
+          query: raw.query && typeof raw.query === 'object' ? raw.query : {},
+          referrerInfo: raw.referrerInfo,
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function installMiniGameErrorListener(onError: (message: string, source: string, stack: string) => void): boolean {
+  const { api } = detectPublishPlatform();
+  try {
+    if (api && typeof api.onError === 'function') {
+      api.onError((err) => {
+        if (typeof err === 'string') {
+          onError(err, 'minigame', '');
+        } else if (err && typeof err === 'object') {
+          const e = err as { message?: string; stack?: string };
+          onError(String(e.message || 'unknown_error'), 'minigame', String(e.stack || ''));
+        }
+      });
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 function getGlobalRuntime(): Record<string, unknown> {

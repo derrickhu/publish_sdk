@@ -1,6 +1,11 @@
 import type { PublishAuthInitOptions, PublishSession } from '../types';
 
+/** 工作室标准微信 request 合法域名（全游戏统一白名单，主路径优先） */
 export const DEFAULT_PUBLISH_AUTH_BASE_URL =
+  'https://rosa-env-d7grf78r5dbd37323.service.tcloudbase.com/publish-auth';
+
+/** CloudBase 默认 HTTP 域名兜底：仅当主域名被域名校验拦截或底层不可达（statusCode === 0）时回退 */
+export const FALLBACK_PUBLISH_AUTH_BASE_URL =
   'https://rosa-env-d7grf78r5dbd37323-1414200063.ap-shanghai.app.tcloudbase.com/publish-auth';
 
 interface RawAuthReply {
@@ -106,6 +111,7 @@ export class PublishAuthClient {
     const force = options?.forceRefresh === true;
     const bufferMs = this.opts.refreshBufferMs ?? 60_000;
     if (!force && this.session && this.session.expiresAt - Date.now() > bufferMs) {
+      this.logIdentity('cache', this.session);
       return this.session;
     }
     if (this.inflight) {
@@ -137,14 +143,40 @@ export class PublishAuthClient {
       }
     }
 
-    const url = `${trimSlash(opts.authBaseUrl)}/v1/auth/login`;
-    const res = await opts.transport.request({
-      url,
-      method: 'POST',
+    const primaryBase = trimSlash(opts.authBaseUrl);
+    const reqInit = {
+      method: 'POST' as const,
       headers: { 'Content-Type': 'application/json' },
       data: body,
       timeoutMs: opts.timeoutMs ?? 8000,
-    });
+    };
+    let res: { statusCode: number; data: unknown } | null = null;
+    let primaryErr: unknown = null;
+    try {
+      res = await opts.transport.request({ ...reqInit, url: `${primaryBase}/v1/auth/login` });
+    } catch (err) {
+      primaryErr = err;
+    }
+    if (!res || res.statusCode === 0) {
+      const fallbackBase =
+        primaryBase === DEFAULT_PUBLISH_AUTH_BASE_URL
+          ? FALLBACK_PUBLISH_AUTH_BASE_URL
+          : primaryBase === FALLBACK_PUBLISH_AUTH_BASE_URL
+            ? DEFAULT_PUBLISH_AUTH_BASE_URL
+            : null;
+      if (fallbackBase) {
+        try {
+          res = await opts.transport.request({ ...reqInit, url: `${fallbackBase}/v1/auth/login` });
+          primaryErr = null;
+        } catch {
+          // keep primaryErr or statusCode 0
+        }
+      }
+    }
+    if (primaryErr && (!res || res.statusCode === 0)) {
+      throw primaryErr;
+    }
+    res = res ?? { statusCode: 0, data: null };
 
     const reply = parseJsonObject<RawAuthReply>(res.data);
     if (res.statusCode !== 200 || !reply || !reply.ok || !reply.open_id || !reply.user_id) {
@@ -172,8 +204,17 @@ export class PublishAuthClient {
     } catch {
       // ignore storage write failure
     }
+    this.logIdentity('login', next);
     this.emit(next);
     return next;
+  }
+
+  private logIdentity(source: 'login' | 'cache', s: PublishSession): void {
+    const unionText = s.unionId || '(none)';
+    // eslint-disable-next-line no-console
+    console.info(
+      `[Identity] source=${source} platform=${s.platform} openId=${s.openId} userId=${s.userId} unionId=${unionText}`,
+    );
   }
 
   private sessionStorageKey(): string {

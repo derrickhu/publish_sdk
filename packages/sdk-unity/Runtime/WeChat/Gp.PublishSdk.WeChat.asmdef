@@ -1,0 +1,25 @@
+{
+  "name": "Gp.PublishSdk.WeChat",
+  "rootNamespace": "Gp.PublishSdk.WeChat",
+  "references": [
+    "Gp.PublishSdk",
+    "Wx"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [
+    "WECHAT_WASM_SDK"
+  ],
+  "versionDefines": [
+    {
+      "name": "com.qq.weixin.minigame",
+      "expression": "",
+      "define": "WECHAT_WASM_SDK"
+    }
+  ],
+  "noEngineReferences": false
+}

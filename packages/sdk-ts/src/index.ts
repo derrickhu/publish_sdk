@@ -1,5 +1,49 @@
-export { PublishAuth, PublishAuthClient, DEFAULT_PUBLISH_AUTH_BASE_URL } from './auth/PublishAuth';
-export { createAutoMiniGameAdapters, detectPublishPlatform } from './adapters/minigame';
+export {
+  PublishAuth,
+  PublishAuthClient,
+  DEFAULT_PUBLISH_AUTH_BASE_URL,
+  FALLBACK_PUBLISH_AUTH_BASE_URL,
+} from './auth/PublishAuth';
+export {
+  PUBLISH_SDK_VERSION,
+  DEFAULT_CLOUDBASE_ORIGIN,
+  FALLBACK_CLOUDBASE_ORIGIN,
+  ANALYTICS_INGEST_PATH,
+  MANAGE_CONFIG_PATH,
+  MANAGE_CLAIM_CODE_PATH,
+  CloudBaseHttpClient,
+} from './core/CloudBaseClient';
+export { DualSlotStorage, isValidJsonObject } from './save/DualSlotStorage';
+export { PublishAnalyticsClient, resolveAttributionFromLaunch } from './analytics/PublishAnalytics';
+export type {
+  AnalyticsEnv,
+  AnalyticsEnvelope,
+  AttributionTouchpointInfo,
+  PublishAnalyticsOptions,
+} from './analytics/PublishAnalytics';
+export { GameManageClient, FiveTapTrigger } from './manage/GameManageClient';
+export type { GameManageState, ClaimCodeReply } from './manage/GameManageClient';
+export {
+  HEALTH_GAME_NOTICE,
+  CADPA_AGE_LABELS,
+  isPlaceholderWxNickname,
+  resolveAppVersion,
+  formatVersionFooter,
+  WxPrivacyGate,
+  defaultWxPrivacyGate,
+  copyToClipboard,
+  hideWxLoadingPage,
+} from './compliance/WxCompliance';
+export type { AppVersionSnapshot } from './compliance/WxCompliance';
+export {
+  createAutoMiniGameAdapters,
+  detectPublishPlatform,
+  collectMiniGameDeviceInfo,
+  refreshMiniGameNetworkType,
+  readMiniGameLaunchOptions,
+  resolveDeviceTier,
+} from './adapters/minigame';
+export type { MiniGameDeviceSnapshot, MiniGameLaunchOptionsSnapshot } from './adapters/minigame';
 export type { PublishPayClient } from './pay/index';
 export type {
   PublishAuthInitOptions,

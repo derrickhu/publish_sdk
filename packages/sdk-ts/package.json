@@ -1,8 +1,8 @@
 {
   "name": "@gp/publish-sdk",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "private": true,
-  "description": "多平台游戏发行客户端 SDK（统一登录主路径，零运行时依赖，预留支付扩展）",
+  "description": "工作室统一小游戏基础能力底座 TS SDK（统一登录主路径、CloudBase 双域容灾、双槽存档、经分埋点、旁路 GM/短码/认领码、微信隐私门与合规工具）",
   "type": "module",
   "main": "./src/index.ts",
   "module": "./src/index.ts",

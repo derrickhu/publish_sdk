@@ -8,10 +8,10 @@
 
 ## 2. 接口清单
 
-默认网关前缀（复用工作室已有 CloudBase 域名，小游戏免新增合法域名）：
+默认网关前缀（统一复用工作室全线微信小游戏已加白名单的 `*.service.tcloudbase.com` 域名；`*.ap-shanghai.app.tcloudbase.com` 仅作为 `status == 0` 兜底，禁止作为首选域名以免真机关开发调试后被微信 `request 合法域名` 拦截）：
 
 ```text
-https://rosa-env-d7grf78r5dbd37323-1414200063.ap-shanghai.app.tcloudbase.com/publish-auth
+https://rosa-env-d7grf78r5dbd37323.service.tcloudbase.com/publish-auth
 ```
 
 ### 2.1 健康检查
