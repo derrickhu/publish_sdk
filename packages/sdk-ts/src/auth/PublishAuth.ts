@@ -60,6 +60,7 @@ export class PublishAuthClient {
   private opts: PublishAuthInitOptions | null = null;
   private session: PublishSession | null = null;
   private inflight: Promise<PublishSession> | null = null;
+  private lastUnionRefreshAttemptAt = 0;
   private readonly listeners = new Set<SessionListener>();
 
   init(opts: PublishAuthInitOptions): void {
@@ -104,27 +105,54 @@ export class PublishAuthClient {
     this.emit(null);
   }
 
-  async login(options?: { forceRefresh?: boolean }): Promise<PublishSession> {
+  async login(options?: {
+    forceRefresh?: boolean;
+    encryptedData?: string;
+    iv?: string;
+  }): Promise<PublishSession> {
     if (!this.opts) {
       throw new Error('[PublishAuth] please call init() before login()');
     }
-    const force = options?.forceRefresh === true;
+    const force = options?.forceRefresh === true || Boolean(options?.encryptedData && options?.iv);
     const bufferMs = this.opts.refreshBufferMs ?? 60_000;
     if (!force && this.session && this.session.expiresAt - Date.now() > bufferMs) {
       this.logIdentity('cache', this.session);
+      // 开放平台绑定后，若历史缓存里 unionId 仍为空，后台静默补刷一次（绝不阻断 OpenID 主路径）
+      if (this.session.platform === 'wechat' && !this.session.unionId) {
+        this.scheduleSilentUnionRefresh();
+      }
       return this.session;
     }
     if (this.inflight) {
       return this.inflight;
     }
 
-    this.inflight = this.performLogin().finally(() => {
+    this.inflight = this.performLogin({
+      encryptedData: options?.encryptedData,
+      iv: options?.iv,
+      source: 'login',
+    }).finally(() => {
       this.inflight = null;
     });
     return this.inflight;
   }
 
-  private async performLogin(): Promise<PublishSession> {
+  private scheduleSilentUnionRefresh(): void {
+    const now = Date.now();
+    if (this.inflight || now - this.lastUnionRefreshAttemptAt < 5 * 60_000) return;
+    this.lastUnionRefreshAttemptAt = now;
+    this.inflight = this.performLogin({ source: 'union_refresh' })
+      .catch(() => this.session!)
+      .finally(() => {
+        this.inflight = null;
+      });
+  }
+
+  private async performLogin(extra?: {
+    encryptedData?: string;
+    iv?: string;
+    source?: 'login' | 'union_refresh';
+  }): Promise<PublishSession> {
     const opts = this.opts!;
     const platform = opts.host.platform;
     const body: Record<string, string> = {
@@ -138,6 +166,8 @@ export class PublishAuthClient {
       const codeRes = await opts.host.getLoginCode();
       if (codeRes.code) body.code = codeRes.code;
       if (codeRes.anonymousCode) body.anonymous_code = codeRes.anonymousCode;
+      if (extra?.encryptedData) body.encrypted_data = extra.encryptedData;
+      if (extra?.iv) body.iv = extra.iv;
       if (!body.code && !body.anonymous_code) {
         throw new Error(`[PublishAuth] ${platform} login returned empty code`);
       }
@@ -204,12 +234,12 @@ export class PublishAuthClient {
     } catch {
       // ignore storage write failure
     }
-    this.logIdentity('login', next);
+    this.logIdentity(extra?.source || 'login', next);
     this.emit(next);
     return next;
   }
 
-  private logIdentity(source: 'login' | 'cache', s: PublishSession): void {
+  private logIdentity(source: 'login' | 'cache' | 'union_refresh', s: PublishSession): void {
     const unionText = s.unionId || '(none)';
     // eslint-disable-next-line no-console
     console.info(

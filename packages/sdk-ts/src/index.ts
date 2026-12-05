@@ -21,8 +21,13 @@ export type {
   AttributionTouchpointInfo,
   PublishAnalyticsOptions,
 } from './analytics/PublishAnalytics';
-export { GameManageClient, FiveTapTrigger } from './manage/GameManageClient';
-export type { GameManageState, ClaimCodeReply } from './manage/GameManageClient';
+export { GameManageClient, FiveTapTrigger, compareSemver } from './manage/GameManageClient';
+export type {
+  GameManageState,
+  ClaimCodeReply,
+  ReleaseControlState,
+  VersionGateStatus,
+} from './manage/GameManageClient';
 export {
   HEALTH_GAME_NOTICE,
   CADPA_AGE_LABELS,

@@ -5,6 +5,31 @@ import {
 } from '../core/CloudBaseClient';
 import type { PublishStorageAdapter, PublishTransportAdapter } from '../types';
 
+export interface ReleaseControlState {
+  minVersion: string;
+  latestVersion: string;
+  forceUpdate: boolean;
+  maintenanceMode: boolean;
+  notice: string;
+  channel: string;
+  trialApprovedVersion: string;
+  grayPercent: number;
+  inGrayBucket: boolean;
+  featureFlags: Record<string, boolean | number | string>;
+  updatedAt: number;
+}
+
+export interface VersionGateStatus {
+  allowed: boolean;
+  needsUpdate: boolean;
+  forceUpdate: boolean;
+  maintenanceMode: boolean;
+  currentVersion: string;
+  minVersion: string;
+  latestVersion: string;
+  notice: string;
+}
+
 export interface GameManageState {
   remoteGmEnabled: boolean;
   scope: string;
@@ -17,6 +42,43 @@ export interface GameManageState {
   unionId: string;
   userId: string;
   ttlSec: number;
+  releaseControl: ReleaseControlState;
+}
+
+export function compareSemver(a: string, b: string): number {
+  const pa = String(a || '')
+    .trim()
+    .replace(/^v/i, '')
+    .split('.')
+    .map((n) => Number.parseInt(n, 10) || 0);
+  const pb = String(b || '')
+    .trim()
+    .replace(/^v/i, '')
+    .split('.')
+    .map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va !== vb) return va > vb ? 1 : -1;
+  }
+  return 0;
+}
+
+function defaultReleaseControl(): ReleaseControlState {
+  return {
+    minVersion: '',
+    latestVersion: '',
+    forceUpdate: false,
+    maintenanceMode: false,
+    notice: '',
+    channel: 'release',
+    trialApprovedVersion: '',
+    grayPercent: 0,
+    inGrayBucket: false,
+    featureFlags: {},
+    updatedAt: 0,
+  };
 }
 
 export interface ClaimCodeReply {
@@ -81,6 +143,7 @@ export class GameManageClient {
     unionId: '',
     userId: '',
     ttlSec: 300,
+    releaseControl: defaultReleaseControl(),
   };
 
   constructor(
@@ -97,7 +160,40 @@ export class GameManageClient {
   }
 
   getState(): GameManageState {
-    return { ...this.state };
+    return {
+      ...this.state,
+      releaseControl: {
+        ...this.state.releaseControl,
+        featureFlags: { ...this.state.releaseControl.featureFlags },
+      },
+    };
+  }
+
+  getReleaseControl(): ReleaseControlState {
+    return {
+      ...this.state.releaseControl,
+      featureFlags: { ...this.state.releaseControl.featureFlags },
+    };
+  }
+
+  evaluateVersionGate(currentVersion: string): VersionGateStatus {
+    const rc = this.state.releaseControl;
+    const cur = String(currentVersion || '').trim();
+    const belowMin = Boolean(cur && rc.minVersion && compareSemver(cur, rc.minVersion) < 0);
+    const belowLatest = Boolean(cur && rc.latestVersion && compareSemver(cur, rc.latestVersion) < 0);
+    const forceUpdate = belowMin || (rc.forceUpdate && belowLatest);
+    const gmBypass = this.isGmAllowed();
+    const maintenanceBlocked = rc.maintenanceMode && !gmBypass;
+    return {
+      allowed: !maintenanceBlocked && !forceUpdate,
+      needsUpdate: belowMin || belowLatest,
+      forceUpdate,
+      maintenanceMode: rc.maintenanceMode,
+      currentVersion: cur,
+      minVersion: rc.minVersion,
+      latestVersion: rc.latestVersion,
+      notice: rc.notice,
+    };
   }
 
   isGmAllowed(): boolean {
@@ -139,6 +235,34 @@ export class GameManageClient {
         return false;
       }
       const idObj = jo.identity as Record<string, unknown> | undefined;
+      const rcObj = jo.release_control as Record<string, unknown> | undefined;
+      const rawFeatures = (rcObj?.feature_flags || jo.features) as Record<string, unknown> | undefined;
+      const featureFlags: Record<string, boolean | number | string> = {};
+      if (rawFeatures && typeof rawFeatures === 'object') {
+        for (const [k, v] of Object.entries(rawFeatures)) {
+          if (typeof v === 'boolean' || typeof v === 'number' || typeof v === 'string') {
+            featureFlags[k] = v;
+          }
+        }
+      }
+      const releaseControl: ReleaseControlState = rcObj
+        ? {
+            minVersion: String(rcObj.min_version || ''),
+            latestVersion: String(rcObj.latest_version || ''),
+            forceUpdate: rcObj.force_update === true,
+            maintenanceMode: rcObj.maintenance_mode === true,
+            notice: String(rcObj.notice || ''),
+            channel: String(rcObj.channel || 'release'),
+            trialApprovedVersion: String(rcObj.trial_approved_version || ''),
+            grayPercent: Number(rcObj.gray_percent || 0),
+            inGrayBucket: rcObj.in_gray_bucket === true,
+            featureFlags,
+            updatedAt: Number(rcObj.updated_at || 0),
+          }
+        : {
+            ...defaultReleaseControl(),
+            featureFlags,
+          };
       const enabled = gm.enabled === true;
       this.state = {
         remoteGmEnabled: enabled,
@@ -152,6 +276,7 @@ export class GameManageClient {
         unionId: String(idObj?.union_id || identity.unionId || ''),
         userId: String(idObj?.user_id || identity.userId || ''),
         ttlSec: Number(jo.ttl_sec || 300),
+        releaseControl,
       };
       return true;
     } catch {

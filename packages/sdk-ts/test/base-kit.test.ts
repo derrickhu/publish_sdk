@@ -255,4 +255,46 @@ describe('@gp/publish-sdk v0.2 unified base kit', () => {
     const shareAttr = resolveAttributionFromLaunch({ scene: 1007, query: { inviter_id: 'wx:friend1', share_scene: 'revive' } }, true);
     expect(shareAttr).toMatchObject({ provider: 'share', match_source: 'share', inviter_id: 'wx:friend1' });
   });
+
+  it('GameManageClient parses release_control and evaluates version gate cleanly', async () => {
+    const gm = new GameManageClient({
+      gameKey: 'biehuang',
+      isDevtools: () => false,
+      transport: {
+        async request() {
+          return {
+            statusCode: 200,
+            data: {
+              ok: true,
+              ttl_sec: 300,
+              identity: { open_id: 'o1', union_id: 'oU_core', user_id: 'wx:o1', player_code: 'ABCD-2345' },
+              gm: { enabled: true, scope: 'global', matched_by: 'unionid', role: 'admin', permissions: ['*'], label: 'Core' },
+              release_control: {
+                min_version: '1.2.0',
+                latest_version: '1.3.0',
+                force_update: true,
+                maintenance_mode: false,
+                notice: '新版本已发布，请重启更新',
+                channel: 'release',
+                trial_approved_version: '1.3.1',
+                gray_percent: 25,
+                in_gray_bucket: true,
+                feature_flags: { new_boss: true },
+                updated_at: 1796460000000,
+              },
+            },
+          };
+        },
+      },
+    });
+    const ok = await gm.fetchGameConfig({ platform: 'wechat', userId: 'wx:o1', openId: 'o1', unionId: 'oU_core' });
+    expect(ok).toBe(true);
+    expect(gm.getState().matchedBy).toBe('unionid');
+    expect(gm.getReleaseControl().trialApprovedVersion).toBe('1.3.1');
+    expect(gm.getReleaseControl().inGrayBucket).toBe(true);
+    expect(gm.evaluateVersionGate('1.1.9').allowed).toBe(false);
+    expect(gm.evaluateVersionGate('1.1.9').forceUpdate).toBe(true);
+    expect(gm.evaluateVersionGate('1.3.0').allowed).toBe(true);
+    expect(gm.evaluateVersionGate('1.3.0').needsUpdate).toBe(false);
+  });
 });

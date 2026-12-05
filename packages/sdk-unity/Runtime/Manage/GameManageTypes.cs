@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 
 namespace Gp.PublishSdk
@@ -12,6 +13,33 @@ namespace Gp.PublishSdk
         public string UnionId = "";
         public string PlayerCode = "";
         public string Error = "";
+    }
+
+    public sealed class ReleaseControlInfo
+    {
+        public string MinVersion = "";
+        public string LatestVersion = "";
+        public bool ForceUpdate;
+        public bool MaintenanceMode;
+        public string Notice = "";
+        public string Channel = "release";
+        public string TrialApprovedVersion = "";
+        public int GrayPercent;
+        public bool InGrayBucket;
+        public long UpdatedAt;
+        public Dictionary<string, object> FeatureFlags = new Dictionary<string, object>();
+    }
+
+    public sealed class VersionGateResult
+    {
+        public bool Allowed = true;
+        public bool NeedsUpdate;
+        public bool ForceUpdate;
+        public bool MaintenanceMode;
+        public string CurrentVersion = "";
+        public string MinVersion = "";
+        public string LatestVersion = "";
+        public string Notice = "";
     }
 
     public sealed class GameManageOptions

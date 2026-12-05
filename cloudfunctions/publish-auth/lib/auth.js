@@ -34,6 +34,8 @@ async function handleLogin(req, deps = {}) {
       appId: cred.appId,
       appSecret: cred.appSecret,
       code: body.code,
+      encryptedData: body.encrypted_data || body.encryptedData,
+      iv: body.iv,
       fetchImpl,
     });
   } else if (platform === 'douyin') {

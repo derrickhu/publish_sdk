@@ -50,9 +50,11 @@ namespace Gp.PublishSdk
         public string RemoteRole { get; private set; } = "none";
         public string RemoteLabel { get; private set; } = "";
         public bool LastSyncOk { get; private set; }
+        public ReleaseControlInfo ReleaseControl { get; private set; } = new ReleaseControlInfo();
 
         public event Action GmChanged;
         public event Action IdentityChanged;
+        public event Action<ReleaseControlInfo> ReleaseControlChanged;
 
         public bool GmAllowed => (_isDevtoolsProvider != null && _isDevtoolsProvider()) || RemoteGmEnabled;
 
@@ -201,8 +203,59 @@ namespace Gp.PublishSdk
             RemoteRole = "none";
             RemoteLabel = "";
             LastSyncOk = false;
+            ReleaseControl = new ReleaseControlInfo();
             GmChanged = null;
             IdentityChanged = null;
+            ReleaseControlChanged = null;
+        }
+
+        public static int CompareSemver(string a, string b)
+        {
+            int[] pa = ParseSemver(a);
+            int[] pb = ParseSemver(b);
+            int len = Math.Max(Math.Max(pa.Length, pb.Length), 3);
+            for (int i = 0; i < len; i++)
+            {
+                int va = i < pa.Length ? pa[i] : 0;
+                int vb = i < pb.Length ? pb[i] : 0;
+                if (va != vb) return va > vb ? 1 : -1;
+            }
+            return 0;
+        }
+
+        private static int[] ParseSemver(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return new[] { 0, 0, 0 };
+            string s = raw.Trim();
+            if (s.StartsWith("v", StringComparison.OrdinalIgnoreCase)) s = s.Substring(1);
+            string[] parts = s.Split('.');
+            int[] nums = new int[parts.Length];
+            for (int i = 0; i < parts.Length; i++)
+            {
+                int.TryParse(parts[i], out nums[i]);
+            }
+            return nums;
+        }
+
+        public VersionGateResult EvaluateVersionGate(string currentVersion = null)
+        {
+            string cur = string.IsNullOrEmpty(currentVersion) ? AppVersionInfo.RawVersion : currentVersion.Trim();
+            var rc = ReleaseControl ?? new ReleaseControlInfo();
+            bool belowMin = !string.IsNullOrEmpty(cur) && !string.IsNullOrEmpty(rc.MinVersion) && CompareSemver(cur, rc.MinVersion) < 0;
+            bool belowLatest = !string.IsNullOrEmpty(cur) && !string.IsNullOrEmpty(rc.LatestVersion) && CompareSemver(cur, rc.LatestVersion) < 0;
+            bool forceUpdate = belowMin || (rc.ForceUpdate && belowLatest);
+            bool maintenanceBlocked = rc.MaintenanceMode && !GmAllowed;
+            return new VersionGateResult
+            {
+                Allowed = !maintenanceBlocked && !forceUpdate,
+                NeedsUpdate = belowMin || belowLatest,
+                ForceUpdate = forceUpdate,
+                MaintenanceMode = rc.MaintenanceMode,
+                CurrentVersion = cur ?? "",
+                MinVersion = rc.MinVersion ?? "",
+                LatestVersion = rc.LatestVersion ?? "",
+                Notice = rc.Notice ?? "",
+            };
         }
 
         public void OnForeground()
@@ -394,9 +447,36 @@ namespace Gp.PublishSdk
             string[] perms = PublishJson.GetStringArray(gmObj, "permissions");
 
             ApplyRemote(enabled, scope, role, label, perms, matchedBy);
+            ApplyReleaseControl(PublishJson.GetObject(jo, "release_control"), PublishJson.GetObject(jo, "features"));
             string unionText = string.IsNullOrEmpty(UnionId) ? "(none)" : UnionId;
-            Debug.Log($"[GameManage] synced openId={OpenId} unionId={unionText} playerCode={PlayerCode} gm={enabled} scope={scope} by={matchedBy}");
+            Debug.Log($"[GameManage] synced openId={OpenId} unionId={unionText} playerCode={PlayerCode} gm={enabled} scope={scope} by={matchedBy} minVer={ReleaseControl.MinVersion} latestVer={ReleaseControl.LatestVersion}");
             return true;
+        }
+
+        private void ApplyReleaseControl(Dictionary<string, object> rcObj, Dictionary<string, object> featuresObj)
+        {
+            var next = new ReleaseControlInfo();
+            if (rcObj != null)
+            {
+                next.MinVersion = PublishJson.GetString(rcObj, "min_version", "");
+                next.LatestVersion = PublishJson.GetString(rcObj, "latest_version", "");
+                next.ForceUpdate = PublishJson.GetBool(rcObj, "force_update");
+                next.MaintenanceMode = PublishJson.GetBool(rcObj, "maintenance_mode");
+                next.Notice = PublishJson.GetString(rcObj, "notice", "");
+                next.Channel = PublishJson.GetString(rcObj, "channel", "release");
+                next.TrialApprovedVersion = PublishJson.GetString(rcObj, "trial_approved_version", "");
+                next.GrayPercent = PublishJson.GetInt(rcObj, "gray_percent", 0);
+                next.InGrayBucket = PublishJson.GetBool(rcObj, "in_gray_bucket");
+                next.UpdatedAt = PublishJson.GetLong(rcObj, "updated_at", 0);
+                var ff = PublishJson.GetObject(rcObj, "feature_flags");
+                if (ff != null) next.FeatureFlags = new Dictionary<string, object>(ff);
+            }
+            if ((next.FeatureFlags == null || next.FeatureFlags.Count == 0) && featuresObj != null)
+            {
+                next.FeatureFlags = new Dictionary<string, object>(featuresObj);
+            }
+            ReleaseControl = next;
+            ReleaseControlChanged?.Invoke(next);
         }
 
         public void ApplyRemote(bool enabled, string scope, string role, string label, string[] permissions, string matchedBy = "openid")

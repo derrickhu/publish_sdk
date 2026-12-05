@@ -25,6 +25,8 @@ namespace Gp.PublishSdk
             public string platform;
             public string code;
             public string anon_id;
+            public string encrypted_data;
+            public string iv;
         }
 
 #pragma warning disable 0649
@@ -56,6 +58,7 @@ namespace Gp.PublishSdk
         private static IPublishStorage _storage = PlayerPrefsPublishStorage.Default;
         private static PublishSession _session;
         private static bool _loggingIn;
+        private static bool _unionSilentRefreshed;
         private static string _lastError = "";
 
         public static event Action<PublishSession> SessionChanged;
@@ -153,6 +156,7 @@ namespace Gp.PublishSdk
         {
             _session = null;
             _loggingIn = false;
+            _unionSilentRefreshed = false;
             _lastError = "";
             SessionChanged = null;
             _storage = PlayerPrefsPublishStorage.Default;
@@ -179,6 +183,12 @@ namespace Gp.PublishSdk
             {
                 LogIdentity("cache", _session);
                 done?.Invoke(_session, null);
+                // 开放平台绑定后，若旧缓存缺少 unionId，后台静默补刷一次（绝不阻断 OpenID 主路径）
+                if (_session.platform == "wechat" && string.IsNullOrEmpty(_session.unionId) && !_unionSilentRefreshed)
+                {
+                    _unionSilentRefreshed = true;
+                    StartCoroutine(SilentUnionRefreshRoutine());
+                }
                 yield break;
             }
 
@@ -211,7 +221,16 @@ namespace Gp.PublishSdk
             done?.Invoke(null, _lastError);
         }
 
-        private IEnumerator LoginOnce(Action<string> done)
+        private IEnumerator SilentUnionRefreshRoutine()
+        {
+            if (_loggingIn) yield break;
+            _loggingIn = true;
+            string ignored = null;
+            yield return LoginOnce(e => ignored = e, "union_refresh");
+            _loggingIn = false;
+        }
+
+        private IEnumerator LoginOnce(Action<string> done, string logSource = "login")
         {
             string platform = DetectPlatform();
             var reqObj = new LoginRequest
@@ -302,7 +321,7 @@ namespace Gp.PublishSdk
             }
             catch (Exception) { }
 
-            LogIdentity("login", _session);
+            LogIdentity(logSource, _session);
             SessionChanged?.Invoke(_session);
             done(null);
         }

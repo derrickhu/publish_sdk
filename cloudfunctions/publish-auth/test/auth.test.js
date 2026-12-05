@@ -202,3 +202,63 @@ test('POST /v1/auth/verify rejects mismatched game_key and tampered token', asyn
   );
   assert.equal(tampered.statusCode, 401);
 });
+
+test('POST /v1/auth/login WeChat non-blocking when unionid absent, and decrypts optional encrypted_data without leaking session_key', async () => {
+  const crypto = require('node:crypto');
+
+  // 1) OpenID-only non-blocking path
+  const openOnlyFetch = mockFetchReturning(200, {
+    openid: 'o6_only_openid_001',
+    session_key: 'SECRET_SESSION_KEY_ONLY_OPEN',
+  });
+  const r1 = await dispatch(
+    {
+      httpMethod: 'POST',
+      path: '/publish-auth/v1/auth/login',
+      body: JSON.stringify({ game_key: 'biehuang', platform: 'wechat', code: 'wx_code_open_only' }),
+    },
+    { env: TEST_ENV, fetchImpl: openOnlyFetch },
+  );
+  assert.equal(r1.statusCode, 200);
+  const b1 = JSON.parse(r1.body);
+  assert.equal(b1.open_id, 'o6_only_openid_001');
+  assert.equal(b1.union_id, '');
+  assert.equal(b1.union_ready, false);
+  assert.equal(r1.body.includes('SECRET_SESSION_KEY'), false);
+
+  // 2) Optional AES-128-CBC encrypted_data fallback yields union_id cleanly
+  const sessionKeyBuf = crypto.randomBytes(16);
+  const ivBuf = crypto.randomBytes(16);
+  const plain = JSON.stringify({
+    openId: 'o6_only_openid_002',
+    unionId: 'oU_decrypted_union_777',
+    watermark: { appid: 'wx_test_appid', timestamp: Math.floor(Date.now() / 1000) },
+  });
+  const cipher = crypto.createCipheriv('aes-128-cbc', sessionKeyBuf, ivBuf);
+  const encryptedData = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]).toString('base64');
+
+  const decryptFetch = mockFetchReturning(200, {
+    openid: 'o6_only_openid_002',
+    session_key: sessionKeyBuf.toString('base64'),
+  });
+  const r2 = await dispatch(
+    {
+      httpMethod: 'POST',
+      path: '/publish-auth/v1/auth/login',
+      body: JSON.stringify({
+        game_key: 'biehuang',
+        platform: 'wechat',
+        code: 'wx_code_decrypt',
+        encrypted_data: encryptedData,
+        iv: ivBuf.toString('base64'),
+      }),
+    },
+    { env: TEST_ENV, fetchImpl: decryptFetch },
+  );
+  assert.equal(r2.statusCode, 200);
+  const b2 = JSON.parse(r2.body);
+  assert.equal(b2.open_id, 'o6_only_openid_002');
+  assert.equal(b2.union_id, 'oU_decrypted_union_777');
+  assert.equal(b2.union_ready, true);
+  assert.equal(r2.body.includes(sessionKeyBuf.toString('base64')), false);
+});
