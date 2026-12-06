@@ -6,6 +6,7 @@ import {
   DualSlotStorage,
   FiveTapTrigger,
   GameManageClient,
+  executeStandardGmWipe,
   HEALTH_GAME_NOTICE,
   PublishAnalyticsClient,
   PublishAuthClient,
@@ -296,5 +297,57 @@ describe('@gp/publish-sdk v0.2 unified base kit', () => {
     expect(gm.evaluateVersionGate('1.1.9').forceUpdate).toBe(true);
     expect(gm.evaluateVersionGate('1.3.0').allowed).toBe(true);
     expect(gm.evaluateVersionGate('1.3.0').needsUpdate).toBe(false);
+  });
+
+  it('executeStandardGmWipe enforces permissions, wipes local dual slots + extra keys, and awaits remote wipe', async () => {
+    const storage = createMemStorage();
+    DualSlotStorage.writeWithBackupRotation(storage, 'save_v2', 'save_v2_bak', '{"lv":1}');
+    DualSlotStorage.writeWithBackupRotation(storage, 'save_v2', 'save_v2_bak', '{"lv":5}');
+    storage.set('cloud_meta', '{"remoteUpdatedAt":999}');
+
+    const deniedGm = new GameManageClient({ gameKey: 'petTower', isDevtools: () => false });
+    const deniedRes = await executeStandardGmWipe({
+      manage: deniedGm,
+      storage,
+      savePrimaryKey: 'save_v2',
+      saveBackupKey: 'save_v2_bak',
+      extraLocalKeys: ['cloud_meta'],
+      resetMemoryAndInitFresh: () => {},
+    });
+    expect(deniedRes.ok).toBe(false);
+    expect(deniedRes.permissionDenied).toBe(true);
+    expect(storage.get('save_v2')).toBe('{"lv":5}');
+
+    const allowedGm = new GameManageClient({ gameKey: 'petTower', isDevtools: () => true });
+    let freshWritten = false;
+    let reloaded = false;
+    let remoteCalled = false;
+    const okRes = await executeStandardGmWipe({
+      manage: allowedGm,
+      storage,
+      savePrimaryKey: 'save_v2',
+      saveBackupKey: 'save_v2_bak',
+      extraLocalKeys: ['cloud_meta'],
+      resetMemoryAndInitFresh: () => {
+        freshWritten = true;
+        storage.set('save_v2', '{"lv":1,"fresh":true}');
+      },
+      wipeRemote: async () => {
+        remoteCalled = true;
+        return { available: true, success: true };
+      },
+      reloadToFreshEntry: () => {
+        reloaded = true;
+      },
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.localCleared).toBe(true);
+    expect(okRes.remoteWiped).toBe(true);
+    expect(freshWritten).toBe(true);
+    expect(remoteCalled).toBe(true);
+    expect(reloaded).toBe(true);
+    expect(storage.get('save_v2_bak')).toBeNull();
+    expect(storage.get('cloud_meta')).toBeNull();
+    expect(storage.get('save_v2')).toBe('{"lv":1,"fresh":true}');
   });
 });

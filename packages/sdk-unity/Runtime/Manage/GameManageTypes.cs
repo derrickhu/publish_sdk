@@ -59,4 +59,36 @@ namespace Gp.PublishSdk
         public int ConfigTimeoutMs = PublishSdkConfig.DefaultManageTimeoutMs;
         public int ClaimTimeoutMs = PublishSdkConfig.DefaultRequestTimeoutMs;
     }
+
+    /// <summary>
+    /// 全工作室标准化 GM 一键清档请求参数（本地双槽 + 附加键 + 内存重置 + 远程云端清除 + 回到第 1 关新手态）。
+    /// </summary>
+    public sealed class GmWipeRequest
+    {
+        public string SavePrimaryKey = "";
+        public string SaveBackupKey = "";
+        public string[] ExtraLocalKeys = Array.Empty<string>();
+        public IPublishStorage Storage;
+        public Action ResetMemoryAndInitFresh;
+        public Func<Task<GmRemoteWipeOutcome>> WipeRemoteAsync;
+        public Action ReloadToFreshEntry;
+    }
+
+    public sealed class GmRemoteWipeOutcome
+    {
+        public bool Available = true;
+        public bool Success;
+        public string Error = "";
+    }
+
+    public sealed class GmWipeResult
+    {
+        public bool Ok;
+        public bool PermissionDenied;
+        public bool LocalCleared;
+        public bool RemoteAvailable;
+        public bool RemoteWiped;
+        public string Error = "";
+        public string Message = "";
+    }
 }

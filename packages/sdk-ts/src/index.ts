@@ -22,6 +22,16 @@ export type {
   PublishAnalyticsOptions,
 } from './analytics/PublishAnalytics';
 export { GameManageClient, FiveTapTrigger, compareSemver } from './manage/GameManageClient';
+export {
+  STANDARD_WIPE_CONFIRM_TITLE,
+  STANDARD_WIPE_CONFIRM_BODY,
+  executeStandardGmWipe,
+} from './manage/GmStandardWipe';
+export type {
+  GmRemoteWipeOutcome,
+  GmStandardWipeOptions,
+  GmStandardWipeResult,
+} from './manage/GmStandardWipe';
 export type {
   GameManageState,
   ClaimCodeReply,

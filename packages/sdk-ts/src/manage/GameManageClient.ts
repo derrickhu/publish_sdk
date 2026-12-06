@@ -200,6 +200,14 @@ export class GameManageClient {
     return Boolean(this.opts.isDevtools?.()) || this.state.remoteGmEnabled;
   }
 
+  hasPermission(perm: string): boolean {
+    if (this.opts.isDevtools?.()) return true;
+    if (!this.state.remoteGmEnabled) return false;
+    if (!perm) return true;
+    const pLower = perm.toLowerCase();
+    return this.state.permissions.some((p) => p === '*' || p.toLowerCase() === pLower);
+  }
+
   resolveNeutralPlayerId(fallback = '本地旅人'): string {
     if (this.state.playerCode) return this.state.playerCode;
     if (this.state.userId) {

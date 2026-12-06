@@ -78,12 +78,25 @@ namespace Gp.PublishSdk
                 EnsureIdentityAsync = options.EnsureIdentityAsync,
             });
 
+            PublishAuthClient.SessionChanged -= OnAuthSessionChanged;
+            PublishAuthClient.SessionChanged += OnAuthSessionChanged;
             Initialized = true;
+        }
+
+        private static void OnAuthSessionChanged(PublishSession session)
+        {
+            if (session == null || string.IsNullOrEmpty(session.userId)) return;
+            // 若后台静默刷新或重登补齐了 UnionID，立刻重新触发旁路 GM 白名单同步，确保真机第一时间亮起 GM 入口
+            if (!string.IsNullOrEmpty(session.unionId) && !Manage.RemoteGmEnabled)
+            {
+                _ = Manage.RefreshAsync(true);
+            }
         }
 
         public static void ResetForTest()
         {
             Initialized = false;
+            PublishAuthClient.SessionChanged -= OnAuthSessionChanged;
             Http.ResetActiveOrigin();
             PublishAuthClient.ResetForTest();
             Analytics.ResetForTest();

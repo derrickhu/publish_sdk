@@ -579,6 +579,106 @@ namespace Gp.PublishSdk
             return t.Length > max ? t.Substring(0, max) : t;
         }
 
+        public const string StandardWipeConfirmTitle = "确认彻底清档";
+        public const string StandardWipeConfirmBody = "将彻底清空本地双槽存档、云端存档与排行等远程档案，并重置为全新新手号。\n\n此操作不可恢复，确定继续？";
+
+        /// <summary>
+        /// 全工作室标准化 GM 一键清档闭环：
+        /// 1. 校验 GmAllowed 与 wipe 权限（fail-closed）；
+        /// 2. 彻底清除本地主槽 + 备份槽（LocalDualSlotStore.RemoveBoth）及全部附加本地键；
+        /// 3. 重建内存与本地全新初始新手档；
+        /// 4. 异步执行远端彻底清档（删除云端文档/强制覆写，不走防抖、不被 cacheOnly 悄悄跳过）；
+        /// 5. 重载回第 1 关新手入口态并返回明确双端结果。
+        /// </summary>
+        public async Task<GmWipeResult> ExecuteStandardWipeAsync(GmWipeRequest req)
+        {
+            if (req == null) throw new ArgumentNullException(nameof(req));
+            if (!GmAllowed)
+            {
+                return new GmWipeResult
+                {
+                    Ok = false,
+                    PermissionDenied = true,
+                    Error = "GM_NOT_ALLOWED",
+                    Message = "当前账号无 GM 权限",
+                };
+            }
+            if (!HasPermission("wipe"))
+            {
+                return new GmWipeResult
+                {
+                    Ok = false,
+                    PermissionDenied = true,
+                    Error = "MISSING_WIPE_PERMISSION",
+                    Message = "当前 GM 角色缺少 wipe 清档权限",
+                };
+            }
+
+            var storage = req.Storage ?? _storage ?? PlayerPrefsPublishStorage.Default;
+            if (!string.IsNullOrEmpty(req.SavePrimaryKey) || !string.IsNullOrEmpty(req.SaveBackupKey))
+            {
+                LocalDualSlotStore.RemoveBoth(storage, req.SavePrimaryKey, req.SaveBackupKey);
+            }
+            if (req.ExtraLocalKeys != null)
+            {
+                for (int i = 0; i < req.ExtraLocalKeys.Length; i++)
+                {
+                    string k = req.ExtraLocalKeys[i];
+                    if (!string.IsNullOrEmpty(k)) storage.Remove(k);
+                }
+            }
+
+            req.ResetMemoryAndInitFresh?.Invoke();
+
+            bool remoteAvailable = false;
+            bool remoteWiped = false;
+            string remoteErr = "";
+            if (req.WipeRemoteAsync != null)
+            {
+                try
+                {
+                    var outcome = await req.WipeRemoteAsync();
+                    remoteAvailable = outcome != null && outcome.Available;
+                    remoteWiped = outcome != null && outcome.Success;
+                    remoteErr = outcome?.Error ?? "";
+                }
+                catch (Exception ex)
+                {
+                    remoteAvailable = true;
+                    remoteWiped = false;
+                    remoteErr = ex.Message;
+                }
+            }
+
+            req.ReloadToFreshEntry?.Invoke();
+
+            string msg;
+            if (!remoteAvailable)
+            {
+                msg = "已完成本地彻底清档（当前为纯本地环境），已重置为第 1 关新手号";
+            }
+            else if (remoteWiped)
+            {
+                msg = "已完成本地 + 云端彻底清档，已重置为第 1 关新手号！";
+            }
+            else
+            {
+                msg = string.IsNullOrEmpty(remoteErr)
+                    ? "本地已彻底清档，但云端清除失败，请联网后重试清档"
+                    : $"本地已彻底清档，但云端清除失败（{remoteErr}）";
+            }
+
+            return new GmWipeResult
+            {
+                Ok = !remoteAvailable || remoteWiped,
+                LocalCleared = true,
+                RemoteAvailable = remoteAvailable,
+                RemoteWiped = remoteWiped,
+                Error = remoteErr,
+                Message = msg,
+            };
+        }
+
         public bool IsInitialized => _inited;
     }
 }

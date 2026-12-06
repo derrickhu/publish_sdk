@@ -15,10 +15,24 @@ namespace Gp.PublishSdk.WeChat
     [Preserve]
     public sealed class WxRuntimeDriver : IWxPlatformDriver, IWxTelemetryDriver
     {
+        private static bool _registered;
+
         [Preserve]
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void AutoRegister()
         {
+            EnsureRegistered();
+        }
+
+        /// <summary>
+        /// 幂等显式注册入口：业务工程（如 CloudBackend.Init）可直接调用本方法建立强引用，
+        /// 彻底防止 UnityLinker 在 WeChat IL2CPP 构建中因无显式调用而静默裁剪整个 Gp.PublishSdk.WeChat 程序集！
+        /// </summary>
+        [Preserve]
+        public static void EnsureRegistered()
+        {
+            if (_registered && WxPlatformBridge.Driver is WxRuntimeDriver) return;
+            _registered = true;
             WxPlatformBridge.Register(new WxRuntimeDriver());
         }
 
