@@ -252,9 +252,64 @@ describe('@gp/publish-sdk v0.2 unified base kit', () => {
     expect(events[0].device).toMatchObject({ network: 'wifi', benchmark_level: 32, device_tier: 'high' });
 
     const dyAttr = resolveAttributionFromLaunch({ scene: 990001, query: { clickid: 'tt_clk_1', utm_source: 'oceanengine' } }, true);
-    expect(dyAttr).toMatchObject({ provider: 'oceanengine', match_source: 'click_id', click_id: 'tt_clk_1' });
+    expect(dyAttr).toMatchObject({ provider: 'oceanengine', channel_group: 'paid_ua', match_source: 'click_id', click_id: 'tt_clk_1' });
     const shareAttr = resolveAttributionFromLaunch({ scene: 1007, query: { inviter_id: 'wx:friend1', share_scene: 'revive' } }, true);
-    expect(shareAttr).toMatchObject({ provider: 'share', match_source: 'share', inviter_id: 'wx:friend1' });
+    expect(shareAttr).toMatchObject({ provider: 'share', channel_group: 'social_viral', match_source: 'share', inviter_id: 'wx:friend1' });
+
+    // Four-track attribution tests: Studio Matrix, CPS, WeChat scene semantic mapping, Gift-code backfill & Cross-promo
+    const matrixAttr = resolveAttributionFromLaunch({
+      scene: 1037,
+      query: { utm_source: 'studio_matrix', utm_medium: 'lobby_float', from_game: 'songjiang', utm_content: 'biehuang_matrix_songjiang_v1' },
+    }, true);
+    expect(matrixAttr).toMatchObject({
+      provider: 'studio_matrix',
+      channel_group: 'studio_matrix',
+      channel: 'songjiang',
+      from_game: 'songjiang',
+      creative_id: 'biehuang_matrix_songjiang_v1',
+      match_source: 'utm',
+    });
+
+    const cpsAttr = resolveAttributionFromLaunch({
+      scene: 1037,
+      query: { utm_source: 'cps', cps_id: 'partner_alpha', utm_content: 'biehuang_cps_a' },
+    }, true);
+    expect(cpsAttr).toMatchObject({
+      provider: 'cps',
+      channel_group: 'cps_partner',
+      channel: 'partner_alpha',
+      cps_id: 'partner_alpha',
+    });
+
+    const searchAttr = resolveAttributionFromLaunch({ scene: 1053, query: {} }, true);
+    expect(searchAttr).toMatchObject({
+      provider: 'wx_search',
+      channel_group: 'official_pool',
+      channel: 'wx_search',
+      match_source: 'scene',
+    });
+
+    const wxcAttr = resolveAttributionFromLaunch({ scene: 1184, query: {} }, true);
+    expect(wxcAttr).toMatchObject({
+      provider: 'wx_channels_video',
+      channel_group: 'creator_content',
+      channel: 'wx_channels_video',
+      match_source: 'scene',
+    });
+
+    analytics.trackAttributionCodeRedeem('xhs01p1', '元宝x200');
+    analytics.trackCrossPromoEvent('click', 'biehuang', 'lobby_float', 'cr_matrix_1');
+    expect(await analytics.flush()).toBe(true);
+    const extraEvents = batches[1].batch;
+    expect(extraEvents.find((e) => e.event_name === 'redeem_attribution')?.params).toMatchObject({
+      code: 'XHS01P1',
+      reward_summary: '元宝x200',
+    });
+    expect(extraEvents.find((e) => e.event_name === 'cross_promo_click')?.params).toMatchObject({
+      target_game: 'biehuang',
+      slot_id: 'lobby_float',
+      creative_id: 'cr_matrix_1',
+    });
   });
 
   it('GameManageClient parses release_control and evaluates version gate cleanly', async () => {

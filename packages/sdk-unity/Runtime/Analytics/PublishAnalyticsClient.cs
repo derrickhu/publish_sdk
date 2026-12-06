@@ -51,6 +51,9 @@ namespace Gp.PublishSdk
             "session_end",
             "login",
             "attribution_touchpoint",
+            "redeem_attribution",
+            "cross_promo_expose",
+            "cross_promo_click",
             "ad_entry_show",
             "ad_request",
             "ad_show",
@@ -263,16 +266,22 @@ namespace Gp.PublishSdk
             string adgroupId = FirstNonEmpty(q, "adgroup_id", "ad_group_id", "adset_id");
             string creativeId = FirstNonEmpty(q, "creative_id", "utm_content", "cid");
             string utmSource = FirstNonEmpty(q, "utm_source", "channel", "source");
+            string utmMedium = FirstNonEmpty(q, "utm_medium");
+            string fromGame = FirstNonEmpty(q, "from_game");
+            string cpsId = FirstNonEmpty(q, "cps_id");
+            string creatorId = FirstNonEmpty(q, "creator_id", "kol_id");
             string inviterId = FirstNonEmpty(q, "inviter_id", "from_uid", "share_uid", "inviter");
             string shareScene = FirstNonEmpty(q, "share_scene", "share_key");
 
             string provider = "organic";
+            string channelGroup = "organic_other";
             string channel = !string.IsNullOrEmpty(scene) ? $"scene_{scene}" : "organic";
             string matchSource = "organic";
 
             if (!string.IsNullOrEmpty(gdtVid) || !string.IsNullOrEmpty(wxAid))
             {
                 provider = "tencent_ads";
+                channelGroup = "paid_ua";
                 channel = !string.IsNullOrEmpty(utmSource) ? utmSource : "tencent_ads";
                 matchSource = !string.IsNullOrEmpty(gdtVid) ? "gdt_vid" : "campaign_params";
             }
@@ -282,26 +291,54 @@ namespace Gp.PublishSdk
                     utmSource.IndexOf("douyin", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     utmSource.IndexOf("ocean", StringComparison.OrdinalIgnoreCase) >= 0;
                 provider = isDouyin ? "oceanengine" : "tencent_ads";
+                channelGroup = "paid_ua";
                 channel = !string.IsNullOrEmpty(utmSource) ? utmSource : provider;
                 matchSource = "click_id";
             }
-            else if (!string.IsNullOrEmpty(campaignId) || !string.IsNullOrEmpty(adgroupId) || !string.IsNullOrEmpty(creativeId) || !string.IsNullOrEmpty(utmSource))
+            else if (!string.IsNullOrEmpty(fromGame) || string.Equals(utmSource, "studio_matrix", StringComparison.OrdinalIgnoreCase))
             {
-                provider = !string.IsNullOrEmpty(utmSource) ? utmSource : "campaign";
-                channel = provider;
-                matchSource = q.ContainsKey("utm_source") || q.ContainsKey("utm_campaign") ? "utm" : "campaign_params";
+                provider = "studio_matrix";
+                channelGroup = "studio_matrix";
+                channel = !string.IsNullOrEmpty(fromGame) ? fromGame : "studio_matrix";
+                matchSource = "utm";
+            }
+            else if (!string.IsNullOrEmpty(cpsId) || string.Equals(utmSource, "cps", StringComparison.OrdinalIgnoreCase))
+            {
+                provider = "cps";
+                channelGroup = "cps_partner";
+                channel = !string.IsNullOrEmpty(cpsId) ? cpsId : (!string.IsNullOrEmpty(utmSource) ? utmSource : "cps");
+                matchSource = "utm";
+            }
+            else if (!string.IsNullOrEmpty(campaignId) || !string.IsNullOrEmpty(adgroupId) || !string.IsNullOrEmpty(creativeId) || !string.IsNullOrEmpty(utmSource) || !string.IsNullOrEmpty(creatorId))
+            {
+                provider = !string.IsNullOrEmpty(utmSource) ? utmSource : (!string.IsNullOrEmpty(creatorId) ? "creator" : "campaign");
+                channelGroup = ClassifyUtmChannelGroup(provider, creatorId);
+                channel = !string.IsNullOrEmpty(utmSource) ? utmSource : (!string.IsNullOrEmpty(creatorId) ? creatorId : "campaign");
+                matchSource = q.ContainsKey("utm_source") || q.ContainsKey("utm_campaign") || !string.IsNullOrEmpty(creatorId) ? "utm" : "campaign_params";
             }
             else if (!string.IsNullOrEmpty(inviterId) || !string.IsNullOrEmpty(shareScene))
             {
                 provider = "share";
+                channelGroup = "social_viral";
                 channel = !string.IsNullOrEmpty(shareScene) ? shareScene : "share";
                 matchSource = "share";
             }
             else if (!string.IsNullOrEmpty(refAppId))
             {
                 provider = "referrer_app";
+                channelGroup = "cps_partner";
                 channel = refAppId;
                 matchSource = "referrer_app";
+            }
+            else if (TryResolveWeChatScene(scene, out string mappedGroup, out string mappedChannel))
+            {
+                channelGroup = mappedGroup;
+                channel = mappedChannel;
+                if (mappedGroup != "organic_other")
+                {
+                    provider = mappedChannel;
+                    matchSource = "scene";
+                }
             }
 
             if (!string.IsNullOrEmpty(scene)) _latestLaunchScene = scene;
@@ -312,22 +349,118 @@ namespace Gp.PublishSdk
             var p = new Dictionary<string, object>
             {
                 ["provider"] = provider,
+                ["channel_group"] = channelGroup,
                 ["channel"] = channel,
                 ["launch_scene"] = scene,
                 ["match_source"] = matchSource,
                 ["is_first_touch"] = isFirstTouch,
                 ["touch_source"] = isReengagement ? "app_show" : "app_launch",
             };
+            if (!string.IsNullOrEmpty(utmMedium)) p["utm_medium"] = utmMedium;
             if (!string.IsNullOrEmpty(campaignId)) p["campaign_id"] = campaignId;
             if (!string.IsNullOrEmpty(adgroupId)) p["adgroup_id"] = adgroupId;
             if (!string.IsNullOrEmpty(creativeId)) p["creative_id"] = creativeId;
             if (!string.IsNullOrEmpty(clickId)) p["click_id"] = clickId;
             if (!string.IsNullOrEmpty(gdtVid)) p["gdt_vid"] = gdtVid;
+            if (!string.IsNullOrEmpty(fromGame)) p["from_game"] = fromGame;
+            if (!string.IsNullOrEmpty(cpsId)) p["cps_id"] = cpsId;
+            if (!string.IsNullOrEmpty(creatorId)) p["creator_id"] = creatorId;
             if (!string.IsNullOrEmpty(refAppId)) p["referrer_app_id"] = refAppId;
             if (!string.IsNullOrEmpty(inviterId)) p["inviter_id"] = inviterId;
             if (!string.IsNullOrEmpty(shareScene)) p["share_scene"] = shareScene;
 
             Track("attribution_touchpoint", p);
+        }
+
+        public static bool TryResolveWeChatScene(string scene, out string channelGroup, out string channel)
+        {
+            channelGroup = "organic_other";
+            channel = "";
+            if (string.IsNullOrEmpty(scene)) return false;
+            switch (scene.Trim())
+            {
+                case "1005": case "1006": case "1027": case "1042": case "1053":
+                    channelGroup = "official_pool"; channel = "wx_search"; return true;
+                case "1187": case "1230":
+                    channelGroup = "official_pool"; channel = "wx_game_circle"; return true;
+                case "1079": case "1117": case "1193": case "1228": case "1231": case "1256": case "1257":
+                    channelGroup = "official_pool"; channel = "wx_game_pool"; return true;
+                case "1176": case "1177": case "1200":
+                    channelGroup = "creator_content"; channel = "wx_channels_live"; return true;
+                case "1175": case "1184": case "1194": case "1195": case "1201": case "1216":
+                    channelGroup = "creator_content"; channel = "wx_channels_video"; return true;
+                case "1035": case "1058": case "1074": case "1082": case "1157": case "1158":
+                    channelGroup = "creator_content"; channel = "wx_official_account"; return true;
+                case "1007":
+                    channelGroup = "social_viral"; channel = "wx_share_single"; return true;
+                case "1008": case "1044":
+                    channelGroup = "social_viral"; channel = "wx_share_group"; return true;
+                case "1154": case "1155":
+                    channelGroup = "social_viral"; channel = "wx_moments_share"; return true;
+                case "1037": case "1038":
+                    channelGroup = "cps_partner"; channel = "wx_miniprogram_jump"; return true;
+                case "1069": case "1168":
+                    channelGroup = "cps_partner"; channel = "wx_app_jump"; return true;
+                case "1045": case "1046": case "1084":
+                    channelGroup = "paid_ua"; channel = "wx_moments_ad"; return true;
+                case "1095":
+                    channelGroup = "paid_ua"; channel = "wx_ad_component"; return true;
+                case "1023":
+                    channelGroup = "organic_other"; channel = "wx_desktop_revisit"; return true;
+                case "1089": case "1103": case "1104": case "1131":
+                    channelGroup = "organic_other"; channel = "wx_revisit_bar"; return true;
+                case "1011": case "1012": case "1013": case "1047": case "1048": case "1049":
+                    channelGroup = "organic_other"; channel = "wx_wxacode"; return true;
+                case "1001":
+                    channelGroup = "organic_other"; channel = "wx_discover_recent"; return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static string ClassifyUtmChannelGroup(string utmSource, string creatorId)
+        {
+            string low = (utmSource ?? "").ToLowerInvariant();
+            if (low == "studio_matrix" || low.Contains("matrix")) return "studio_matrix";
+            if (low == "cps" || low.Contains("cps") || low.Contains("alliance") || low.Contains("swap")) return "cps_partner";
+            if (low == "share" || low.Contains("viral")) return "social_viral";
+            if (low.Contains("tencent_ads") || low.Contains("ocean") || low.Contains("gdt") || low.Contains("paid")) return "paid_ua";
+            if (!string.IsNullOrEmpty(creatorId) || low.Contains("channel") || low.Contains("kol") || low.Contains("creator") ||
+                low.Contains("douyin") || low.Contains("xhs") || low.Contains("xiaohongshu") || low.Contains("bili") ||
+                low.Contains("kuaishou") || low.Contains("wx_oa"))
+                return "creator_content";
+            if (low.Contains("search") || low.Contains("pool") || low.Contains("circle") || low.Contains("taptap"))
+                return "official_pool";
+            return "creator_content";
+        }
+
+        /// <summary>轨 D：域外口令码/福利码兑换反向归因事件（供 game-analysis 对 7 天内自然/搜一搜用户反向染色）。</summary>
+        public void TrackAttributionCodeRedeem(string code, string rewardSummary = "", Dictionary<string, object> extra = null)
+        {
+            string norm = Clip(code, 32).ToUpperInvariant();
+            if (string.IsNullOrEmpty(norm)) return;
+            var p = new Dictionary<string, object> { ["code"] = norm };
+            if (!string.IsNullOrEmpty(rewardSummary)) p["reward_summary"] = Clip(rewardSummary, 128);
+            if (extra != null) foreach (var kv in extra) p[kv.Key] = kv.Value;
+            Track("redeem_attribution", p);
+        }
+
+        /// <summary>工作室跨游矩阵互推漏斗打点（action = expose | click）。</summary>
+        public void TrackCrossPromoEvent(string action, string targetGame, string slotId, string creativeId = "", Dictionary<string, object> extra = null)
+        {
+            string target = Clip(targetGame, 64);
+            if (string.IsNullOrEmpty(target)) return;
+            string evName = string.Equals(action, "click", StringComparison.OrdinalIgnoreCase)
+                ? "cross_promo_click"
+                : "cross_promo_expose";
+            var p = new Dictionary<string, object>
+            {
+                ["target_game"] = target,
+                ["slot_id"] = Clip(string.IsNullOrEmpty(slotId) ? "default" : slotId, 64),
+            };
+            if (!string.IsNullOrEmpty(creativeId)) p["creative_id"] = Clip(creativeId, 64);
+            if (extra != null) foreach (var kv in extra) p[kv.Key] = kv.Value;
+            Track(evName, p);
         }
 
         public void Track(string eventName, Dictionary<string, object> eventParams = null)

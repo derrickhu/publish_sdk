@@ -14,7 +14,7 @@ export {
   CloudBaseHttpClient,
 } from './core/CloudBaseClient';
 export { DualSlotStorage, isValidJsonObject } from './save/DualSlotStorage';
-export { PublishAnalyticsClient, resolveAttributionFromLaunch } from './analytics/PublishAnalytics';
+export { PublishAnalyticsClient, resolveAttributionFromLaunch, resolveWeChatScene } from './analytics/PublishAnalytics';
 export type {
   AnalyticsEnv,
   AnalyticsEnvelope,

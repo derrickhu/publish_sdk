@@ -62,12 +62,17 @@ export interface AnalyticsEnvelope {
 
 export interface AttributionTouchpointInfo {
   provider: string;
+  channel_group: string;
   channel: string;
+  utm_medium: string;
   campaign_id: string;
   adgroup_id: string;
   creative_id: string;
   click_id: string;
   gdt_vid: string;
+  from_game: string;
+  cps_id: string;
+  creator_id: string;
   launch_scene: string;
   referrer_app_id: string;
   inviter_id: string;
@@ -91,6 +96,9 @@ const UNTHROTTLED_EVENTS = new Set([
   'session_end',
   'login',
   'attribution_touchpoint',
+  'redeem_attribution',
+  'cross_promo_expose',
+  'cross_promo_click',
   'ad_entry_show',
   'ad_request',
   'ad_show',
@@ -118,6 +126,110 @@ function parseWeixinAdInfo(raw: string): { aid: string; traceId: string } {
   };
 }
 
+export function resolveWeChatScene(scene: string): { channelGroup: string; channel: string } | null {
+  const s = cleanStr(scene, 32);
+  if (!s) return null;
+  switch (s) {
+    case '1005':
+    case '1006':
+    case '1027':
+    case '1042':
+    case '1053':
+      return { channelGroup: 'official_pool', channel: 'wx_search' };
+    case '1187':
+    case '1230':
+      return { channelGroup: 'official_pool', channel: 'wx_game_circle' };
+    case '1079':
+    case '1117':
+    case '1193':
+    case '1228':
+    case '1231':
+    case '1256':
+    case '1257':
+      return { channelGroup: 'official_pool', channel: 'wx_game_pool' };
+    case '1176':
+    case '1177':
+    case '1200':
+      return { channelGroup: 'creator_content', channel: 'wx_channels_live' };
+    case '1175':
+    case '1184':
+    case '1194':
+    case '1195':
+    case '1201':
+    case '1216':
+      return { channelGroup: 'creator_content', channel: 'wx_channels_video' };
+    case '1035':
+    case '1058':
+    case '1074':
+    case '1082':
+    case '1157':
+    case '1158':
+      return { channelGroup: 'creator_content', channel: 'wx_official_account' };
+    case '1007':
+      return { channelGroup: 'social_viral', channel: 'wx_share_single' };
+    case '1008':
+    case '1044':
+      return { channelGroup: 'social_viral', channel: 'wx_share_group' };
+    case '1154':
+    case '1155':
+      return { channelGroup: 'social_viral', channel: 'wx_moments_share' };
+    case '1037':
+    case '1038':
+      return { channelGroup: 'cps_partner', channel: 'wx_miniprogram_jump' };
+    case '1069':
+    case '1168':
+      return { channelGroup: 'cps_partner', channel: 'wx_app_jump' };
+    case '1045':
+    case '1046':
+    case '1084':
+      return { channelGroup: 'paid_ua', channel: 'wx_moments_ad' };
+    case '1095':
+      return { channelGroup: 'paid_ua', channel: 'wx_ad_component' };
+    case '1023':
+      return { channelGroup: 'organic_other', channel: 'wx_desktop_revisit' };
+    case '1089':
+    case '1103':
+    case '1104':
+    case '1131':
+      return { channelGroup: 'organic_other', channel: 'wx_revisit_bar' };
+    case '1011':
+    case '1012':
+    case '1013':
+    case '1047':
+    case '1048':
+    case '1049':
+      return { channelGroup: 'organic_other', channel: 'wx_wxacode' };
+    case '1001':
+      return { channelGroup: 'organic_other', channel: 'wx_discover_recent' };
+    default:
+      return null;
+  }
+}
+
+function classifyUtmChannelGroup(utmSource: string, creatorId: string): string {
+  const low = utmSource.toLowerCase();
+  if (low === 'studio_matrix' || low.includes('matrix')) return 'studio_matrix';
+  if (low === 'cps' || low.includes('cps') || low.includes('alliance') || low.includes('swap')) return 'cps_partner';
+  if (low === 'share' || low.includes('viral')) return 'social_viral';
+  if (low.includes('tencent_ads') || low.includes('ocean') || low.includes('gdt') || low.includes('paid')) return 'paid_ua';
+  if (
+    creatorId ||
+    low.includes('channel') ||
+    low.includes('kol') ||
+    low.includes('creator') ||
+    low.includes('douyin') ||
+    low.includes('xhs') ||
+    low.includes('xiaohongshu') ||
+    low.includes('bili') ||
+    low.includes('kuaishou') ||
+    low.includes('wx_oa')
+  ) {
+    return 'creator_content';
+  }
+  if (low.includes('search') || low.includes('pool') || low.includes('circle') || low.includes('taptap')) return 'official_pool';
+  return 'creator_content';
+}
+
 export function resolveAttributionFromLaunch(
   launch: MiniGameLaunchOptionsSnapshot | null | undefined,
   isFirstTouch: boolean,
@@ -133,43 +245,78 @@ export function resolveAttributionFromLaunch(
   const adgroupId = cleanStr(query.adgroup_id || query.ad_group_id || query.adset_id, 64);
   const creativeId = cleanStr(query.creative_id || query.utm_content || query.cid, 64);
   const utmSource = cleanStr(query.utm_source || query.channel || query.source, 64);
+  const utmMedium = cleanStr(query.utm_medium, 64);
+  const fromGame = cleanStr(query.from_game, 64);
+  const cpsId = cleanStr(query.cps_id, 64);
+  const creatorId = cleanStr(query.creator_id || query.kol_id, 64);
   const inviterId = cleanStr(query.inviter_id || query.from_uid || query.share_uid || query.inviter, 128);
   const shareScene = cleanStr(query.share_scene || query.share_key, 64);
 
   let provider = 'organic';
+  let channelGroup = 'organic_other';
   let channel = launchScene ? `scene_${launchScene}` : 'organic';
   let matchSource = 'organic';
 
   if (gdtVid || wxAdInfo.aid) {
     provider = 'tencent_ads';
+    channelGroup = 'paid_ua';
     channel = utmSource || 'tencent_ads';
     matchSource = gdtVid ? 'gdt_vid' : 'campaign_params';
   } else if (clickId) {
     provider = /douyin|tt|ocean|bytedance/i.test(utmSource) || Boolean(query.clickid) ? 'oceanengine' : 'tencent_ads';
+    channelGroup = 'paid_ua';
     channel = utmSource || provider;
     matchSource = 'click_id';
-  } else if (campaignId || adgroupId || creativeId || utmSource) {
-    provider = utmSource || 'campaign';
-    channel = utmSource || 'campaign';
-    matchSource = query.utm_source || query.utm_campaign ? 'utm' : 'campaign_params';
+  } else if (fromGame || utmSource.toLowerCase() === 'studio_matrix') {
+    provider = 'studio_matrix';
+    channelGroup = 'studio_matrix';
+    channel = fromGame || 'studio_matrix';
+    matchSource = 'utm';
+  } else if (cpsId || utmSource.toLowerCase() === 'cps') {
+    provider = 'cps';
+    channelGroup = 'cps_partner';
+    channel = cpsId || utmSource || 'cps';
+    matchSource = 'utm';
+  } else if (campaignId || adgroupId || creativeId || utmSource || creatorId) {
+    provider = utmSource || (creatorId ? 'creator' : 'campaign');
+    channelGroup = classifyUtmChannelGroup(provider, creatorId);
+    channel = utmSource || creatorId || 'campaign';
+    matchSource = query.utm_source || query.utm_campaign || creatorId ? 'utm' : 'campaign_params';
   } else if (inviterId || shareScene) {
     provider = 'share';
+    channelGroup = 'social_viral';
     channel = shareScene || 'share';
     matchSource = 'share';
   } else if (referrerAppId) {
     provider = 'referrer_app';
+    channelGroup = 'cps_partner';
     channel = referrerAppId;
     matchSource = 'referrer_app';
+  } else if (launchScene) {
+    const mapped = resolveWeChatScene(launchScene);
+    if (mapped) {
+      channelGroup = mapped.channelGroup;
+      channel = mapped.channel;
+      if (mapped.channelGroup !== 'organic_other') {
+        provider = mapped.channel;
+        matchSource = 'scene';
+      }
+    }
   }
 
   return {
     provider,
+    channel_group: channelGroup,
     channel,
+    utm_medium: utmMedium,
     campaign_id: campaignId,
     adgroup_id: adgroupId,
     creative_id: creativeId,
     click_id: clickId,
     gdt_vid: gdtVid,
+    from_game: fromGame,
+    cps_id: cpsId,
+    creator_id: creatorId,
     launch_scene: launchScene,
     referrer_app_id: referrerAppId,
     inviter_id: inviterId,
@@ -305,17 +452,22 @@ export class PublishAnalyticsClient {
 
     const params: Record<string, unknown> = {
       provider: info.provider,
+      channel_group: info.channel_group,
       channel: info.channel,
       launch_scene: info.launch_scene,
       match_source: info.match_source,
       is_first_touch: info.is_first_touch,
       touch_source: isReengagement ? 'app_show' : 'app_launch',
     };
+    if (info.utm_medium) params.utm_medium = info.utm_medium;
     if (info.campaign_id) params.campaign_id = info.campaign_id;
     if (info.adgroup_id) params.adgroup_id = info.adgroup_id;
     if (info.creative_id) params.creative_id = info.creative_id;
     if (info.click_id) params.click_id = info.click_id;
     if (info.gdt_vid) params.gdt_vid = info.gdt_vid;
+    if (info.from_game) params.from_game = info.from_game;
+    if (info.cps_id) params.cps_id = info.cps_id;
+    if (info.creator_id) params.creator_id = info.creator_id;
     if (info.referrer_app_id) params.referrer_app_id = info.referrer_app_id;
     if (info.inviter_id) params.inviter_id = info.inviter_id;
     if (info.share_scene) params.share_scene = info.share_scene;
@@ -555,6 +707,39 @@ export class PublishAnalyticsClient {
       product_id: cleanStr(productId, 64),
       amount_cny: Math.round(amountCny * 100) / 100,
       currency: cleanStr(currency || 'CNY', 16),
+      ...extra,
+    });
+  }
+
+  /** 轨 D：域外口令码/福利码兑换反向归因事件（供 game-analysis 对 7 天内自然/搜一搜用户反向染色） */
+  trackAttributionCodeRedeem(
+    code: string,
+    rewardSummary = '',
+    extra: Record<string, unknown> = {},
+  ): void {
+    const normalized = cleanStr(code, 32).toUpperCase();
+    if (!normalized) return;
+    this.track('redeem_attribution', {
+      code: normalized,
+      ...(rewardSummary ? { reward_summary: cleanStr(rewardSummary, 128) } : {}),
+      ...extra,
+    });
+  }
+
+  /** 工作室跨游矩阵互推漏斗打点（action = expose | click） */
+  trackCrossPromoEvent(
+    action: 'expose' | 'click',
+    targetGame: string,
+    slotId: string,
+    creativeId = '',
+    extra: Record<string, unknown> = {},
+  ): void {
+    const target = cleanStr(targetGame, 64);
+    if (!target) return;
+    this.track(action === 'click' ? 'cross_promo_click' : 'cross_promo_expose', {
+      target_game: target,
+      slot_id: cleanStr(slotId || 'default', 64),
+      ...(creativeId ? { creative_id: cleanStr(creativeId, 64) } : {}),
       ...extra,
     });
   }
