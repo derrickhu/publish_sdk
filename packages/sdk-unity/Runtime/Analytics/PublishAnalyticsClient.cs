@@ -225,6 +225,14 @@ namespace Gp.PublishSdk
             EnsureDefaultInit();
             string prev = _userId;
             _userId = userId ?? "";
+            if (!string.IsNullOrEmpty(_userId))
+            {
+                for (int i = 0; i < _queue.Count; i++)
+                {
+                    if (string.IsNullOrEmpty(_queue[i].UserId))
+                        _queue[i].UserId = _userId;
+                }
+            }
             if (!string.IsNullOrEmpty(_userId) && string.IsNullOrEmpty(prev) && trackLogin)
             {
                 Track("login", new Dictionary<string, object> { ["from_anonymous"] = true });
