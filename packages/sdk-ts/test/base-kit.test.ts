@@ -405,4 +405,41 @@ describe('@gp/publish-sdk v0.2 unified base kit', () => {
     expect(storage.get('cloud_meta')).toBeNull();
     expect(storage.get('save_v2')).toBe('{"lv":1,"fresh":true}');
   });
+
+  it('PublishAuthClient.syncSession keeps single identity truth and persists external *-api session', () => {
+    const storage = createMemStorage();
+    const auth = new PublishAuthClient();
+    auth.init({
+      gameKey: 'hotpot',
+      authBaseUrl: 'https://rosa-env-d7grf78r5dbd37323.service.tcloudbase.com/publish-auth',
+      host: { platform: 'wechat', getLoginCode: async () => ({ code: '' }) },
+      transport: { request: async () => ({ statusCode: 200, data: {} }) },
+      storage,
+    });
+    let observedUserId = '';
+    auth.onSessionChange((s) => {
+      observedUserId = s?.userId || '';
+    });
+    auth.syncSession(
+      {
+        gameKey: 'hotpot',
+        platform: 'wechat',
+        userId: 'wx:o_ext_1',
+        openId: 'o_ext_1',
+        unionId: 'u_ext_1',
+        anonymousOpenId: '',
+        unionReady: true,
+        token: 'jwt_ext',
+        expiresAt: Date.now() + 3600_000,
+        ttlSec: 3600,
+        serverTime: Date.now(),
+      },
+      { source: 'login' },
+    );
+    expect(auth.getUserId()).toBe('wx:o_ext_1');
+    expect(auth.getOpenId()).toBe('o_ext_1');
+    expect(auth.getUnionId()).toBe('u_ext_1');
+    expect(observedUserId).toBe('wx:o_ext_1');
+    expect(storage.get('__gp_publish_auth_hotpot_wechat__')).toContain('u_ext_1');
+  });
 });

@@ -105,6 +105,37 @@ export class PublishAuthClient {
     this.emit(null);
   }
 
+  /**
+   * 同步由游戏独立后端（如托管微信 session_key 供游戏圈解密的 *-api/login）换取到的会话，
+   * 保持 PublishAuth 为全工程单一身份源，同时避免重复 wx.login() 冲失效旧 session_key。
+   */
+  syncSession(
+    session: PublishSession,
+    opts?: { persist?: boolean; source?: 'login' | 'cache' | 'union_refresh' | 'external'; silent?: boolean },
+  ): void {
+    if (!session || !session.userId) return;
+    this.session = { ...session };
+    if (opts?.persist !== false && this.opts) {
+      try {
+        this.opts.storage.set(this.sessionStorageKey(), JSON.stringify(this.session));
+      } catch {
+        // ignore storage write failure
+      }
+    }
+    if (!opts?.silent) {
+      this.logIdentity(opts?.source || 'login', this.session);
+    }
+    this.emit(this.session);
+  }
+
+  logIdentity(source: 'login' | 'cache' | 'union_refresh' | 'external', s: PublishSession): void {
+    const unionText = s.unionId || '(none)';
+    // eslint-disable-next-line no-console
+    console.info(
+      `[Identity] source=${source} platform=${s.platform} openId=${s.openId} userId=${s.userId} unionId=${unionText}`,
+    );
+  }
+
   async login(options?: {
     forceRefresh?: boolean;
     encryptedData?: string;
@@ -237,14 +268,6 @@ export class PublishAuthClient {
     this.logIdentity(extra?.source || 'login', next);
     this.emit(next);
     return next;
-  }
-
-  private logIdentity(source: 'login' | 'cache' | 'union_refresh', s: PublishSession): void {
-    const unionText = s.unionId || '(none)';
-    // eslint-disable-next-line no-console
-    console.info(
-      `[Identity] source=${source} platform=${s.platform} openId=${s.openId} userId=${s.userId} unionId=${unionText}`,
-    );
   }
 
   private sessionStorageKey(): string {
