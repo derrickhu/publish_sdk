@@ -42,6 +42,11 @@ interface MiniGameGlobal {
     query?: Record<string, string>;
     referrerInfo?: { appId?: string; extraData?: Record<string, unknown> };
   };
+  getEnterOptionsSync?: () => {
+    scene?: number | string;
+    query?: Record<string, string>;
+    referrerInfo?: { appId?: string; extraData?: Record<string, unknown> };
+  };
   onError?: (cb: (err: unknown) => void) => void;
 }
 
@@ -130,11 +135,14 @@ export function refreshMiniGameNetworkType(onNetwork: (networkType: string) => v
 
 export function readMiniGameLaunchOptions(): MiniGameLaunchOptionsSnapshot | null {
   const { api } = detectPublishPlatform();
+  if (!api) return null;
+  let primary: MiniGameLaunchOptionsSnapshot | null = null;
+  let enter: MiniGameLaunchOptionsSnapshot | null = null;
   try {
-    if (api && typeof api.getLaunchOptionsSync === 'function') {
+    if (typeof api.getLaunchOptionsSync === 'function') {
       const raw = api.getLaunchOptionsSync();
       if (raw && typeof raw === 'object') {
-        return {
+        primary = {
           scene: raw.scene,
           query: raw.query && typeof raw.query === 'object' ? raw.query : {},
           referrerInfo: raw.referrerInfo,
@@ -144,7 +152,35 @@ export function readMiniGameLaunchOptions(): MiniGameLaunchOptionsSnapshot | nul
   } catch {
     // ignore
   }
-  return null;
+  try {
+    if (typeof api.getEnterOptionsSync === 'function') {
+      const rawEnter = api.getEnterOptionsSync();
+      if (rawEnter && typeof rawEnter === 'object') {
+        enter = {
+          scene: rawEnter.scene,
+          query: rawEnter.query && typeof rawEnter.query === 'object' ? rawEnter.query : {},
+          referrerInfo: rawEnter.referrerInfo,
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  if (!primary && !enter) return null;
+  const primaryScene = primary?.scene !== undefined && primary?.scene !== null && String(primary.scene).trim() !== '' && String(primary.scene).trim() !== '0'
+    ? primary.scene
+    : undefined;
+  const enterScene = enter?.scene !== undefined && enter?.scene !== null && String(enter.scene).trim() !== '' && String(enter.scene).trim() !== '0'
+    ? enter.scene
+    : undefined;
+  return {
+    scene: primaryScene ?? enterScene ?? primary?.scene ?? enter?.scene,
+    query: {
+      ...(enter?.query || {}),
+      ...(primary?.query || {}),
+    },
+    referrerInfo: primary?.referrerInfo?.appId ? primary.referrerInfo : (enter?.referrerInfo ?? primary?.referrerInfo),
+  };
 }
 
 export function installMiniGameErrorListener(onError: (message: string, source: string, stack: string) => void): boolean {

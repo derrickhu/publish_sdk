@@ -442,4 +442,84 @@ describe('@gp/publish-sdk v0.2 unified base kit', () => {
     expect(observedUserId).toBe('wx:o_ext_1');
     expect(storage.get('__gp_publish_auth_hotpot_wechat__')).toContain('u_ext_1');
   });
+
+  it('PublishAnalyticsClient filters my_miniprogram noise, prioritizes official_pool over system referrer, backfills user_id, and supports samplingRules', async () => {
+    const myMini = resolveAttributionFromLaunch(
+      { scene: 1089, query: { source: 'my_miniprogram' } },
+      false,
+    );
+    expect(myMini).toMatchObject({
+      channel_group: 'organic_other',
+      channel: 'wx_revisit_bar',
+      provider: 'organic',
+      launch_scene: '1089',
+    });
+
+    const pcGameCenter = resolveAttributionFromLaunch(
+      { scene: 1400, query: {}, referrerInfo: { appId: 'wx62d9035fd4fd2059' } },
+      true,
+    );
+    expect(pcGameCenter).toMatchObject({
+      channel_group: 'official_pool',
+      channel: 'wx_game_center',
+      provider: 'wx_game_center',
+      match_source: 'scene',
+      launch_scene: '1400',
+    });
+
+    const topSearch = resolveAttributionFromLaunch(
+      { scene: 1106, query: {}, referrerInfo: { appId: 'wx_internal_search' } },
+      true,
+    );
+    expect(topSearch).toMatchObject({
+      channel_group: 'official_pool',
+      channel: 'wx_search',
+      provider: 'wx_search',
+      launch_scene: '1106',
+    });
+
+    expect(resolveAttributionFromLaunch({ scene: '021036', query: {} }, false)).toMatchObject({
+      channel_group: 'organic_other',
+      channel: 'dy_sidebar_revisit',
+    });
+    expect(resolveAttributionFromLaunch({ scene: '021020', query: {} }, false)).toMatchObject({
+      channel_group: 'organic_other',
+      channel: 'dy_desktop_revisit',
+    });
+    expect(resolveAttributionFromLaunch({ scene: '263042', query: {} }, true)).toMatchObject({
+      channel_group: 'official_pool',
+      channel: 'dy_game_center',
+    });
+
+    const storage = createMemStorage();
+    const batches: Array<{ batch: AnalyticsEnvelope[] }> = [];
+    const analytics = new PublishAnalyticsClient();
+    analytics.init({
+      gameKey: 'testGame',
+      platform: 'wechat',
+      autoCaptureAttribution: false,
+      autoRefreshNetwork: false,
+      samplingRules: { noisy_event: 0, session_start: 0 },
+      storage,
+      transport: {
+        async request(opts) {
+          batches.push(opts.data as { batch: AnalyticsEnvelope[] });
+          return { statusCode: 200, data: { ok: true } };
+        },
+      },
+    });
+    analytics.captureLaunchAttribution({ scene: 1106, query: {} }, false);
+    analytics.track('noisy_event', { x: 1 }); // dropped by samplingRules=0
+    analytics.setUserId('wx:openid_backfill');
+    analytics.trackSessionStart('main_boot', 'ok'); // unthrottled, ignores samplingRules=0
+    expect(await analytics.flush()).toBe(true);
+
+    const events = batches[0].batch;
+    expect(events.some((e) => e.event_name === 'noisy_event')).toBe(false);
+    const tp = events.find((e) => e.event_name === 'attribution_touchpoint');
+    expect(tp?.user_id).toBe('wx:openid_backfill');
+    expect(tp?.params.launch_scene).toBe('1106');
+    const ss = events.find((e) => e.event_name === 'session_start');
+    expect(ss?.params.launch_scene).toBe('1106');
+  });
 });

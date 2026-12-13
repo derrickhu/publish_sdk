@@ -62,7 +62,27 @@ namespace Gp.PublishSdk
             "purchase_complete",
         };
 
+        private static readonly HashSet<string> SystemQueryNoise = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "my_miniprogram",
+            "recent",
+            "sidebar",
+            "homepage",
+            "desktop",
+            "miniprogram",
+            "wx_miniprogram",
+            "default",
+            "unknown",
+            "none",
+            "organic",
+            "null",
+            "undefined",
+        };
+
         private bool _inited;
+        private bool _hasExplicitInit;
+        private bool _coldLaunchAttributionCaptured;
+        private bool _networkRefreshed;
         private bool _flushing;
         private string _gameKey = "";
         private string _appVersion = "";
@@ -98,6 +118,7 @@ namespace Gp.PublishSdk
         public string UserId => _userId;
         public string ResolvedVersion => string.IsNullOrEmpty(_appVersion) ? AppVersionInfo.RawVersion : _appVersion;
         public string ResolvedEnv => string.IsNullOrEmpty(_env) ? ResolveDefaultEnv() : _env;
+        public string LatestLaunchScene => _latestLaunchScene;
         public int PendingCount => _queue.Count;
 
         public void ResetForTest()
@@ -108,6 +129,9 @@ namespace Gp.PublishSdk
                 _errorHookInstalled = false;
             }
             _inited = false;
+            _hasExplicitInit = false;
+            _coldLaunchAttributionCaptured = false;
+            _networkRefreshed = false;
             _flushing = false;
             _userId = "";
             _anonymousId = "";
@@ -157,22 +181,59 @@ namespace Gp.PublishSdk
                 ? options.Endpoint
                 : "";
 
-            if (_inited) return;
-            long now = NowMs();
-            _anonymousId = LoadOrCreateAnonymousId();
-            _sessionId = NewId();
-            _sessionSeq = 0;
-            _sessionStartMs = now;
-            _bootStartMs = now;
-            _reportedTutorialSteps.Clear();
-            _reportedBootStages.Clear();
-            _sessionErrorCount = 0;
-            _burstCounts.Clear();
-            RestorePersistedQueue();
-            _inited = true;
-
-            if (options.AutoRefreshNetwork && telemetryDriver != null)
+            bool wasPreInitedOnly = _inited && !_hasExplicitInit;
+            if (!_inited)
             {
+                long now = NowMs();
+                _anonymousId = LoadOrCreateAnonymousId();
+                _sessionId = NewId();
+                _sessionSeq = 0;
+                _sessionStartMs = now;
+                _bootStartMs = now;
+                _reportedTutorialSteps.Clear();
+                _reportedBootStages.Clear();
+                _sessionErrorCount = 0;
+                _burstCounts.Clear();
+                RestorePersistedQueue();
+                _inited = true;
+            }
+            else if (wasPreInitedOnly)
+            {
+                // 兜底修复：若业务层在 PublishSdk.Init 前触发了 EnsureDefaultInit（如 LoadingOverlay 提前打 boot_milestone），
+                // 必须将队列里空缺的 game_key / app_version / env 回填完整，并继续执行下方自动归因与网络刷新，严禁提前 return 吞掉首触 launch_scene！
+                string resolvedVer = ResolvedVersion;
+                string resolvedEnv = ResolvedEnv;
+                string resolvedPlatform = _platformProvider != null
+                    ? _platformProvider()
+                    : (WxPlatformBridge.IsWeChatRuntime ? "wechat" : "dev");
+                for (int i = 0; i < _queue.Count; i++)
+                {
+                    if (string.IsNullOrEmpty(_queue[i].GameKey) && !string.IsNullOrEmpty(_gameKey))
+                        _queue[i].GameKey = _gameKey;
+                    if (string.IsNullOrEmpty(_queue[i].AppVersion) && !string.IsNullOrEmpty(resolvedVer))
+                        _queue[i].AppVersion = resolvedVer;
+                    if (string.IsNullOrEmpty(_queue[i].Env) && !string.IsNullOrEmpty(resolvedEnv))
+                        _queue[i].Env = resolvedEnv;
+                    if ((string.IsNullOrEmpty(_queue[i].Platform) || _queue[i].Platform == "dev") && !string.IsNullOrEmpty(resolvedPlatform))
+                        _queue[i].Platform = resolvedPlatform;
+                }
+            }
+            else
+            {
+                // 已经显式 Init 过：若之前驱动未就绪导致首触未采集，此处允许补采一次
+                if (options.AutoCaptureAttribution && !_coldLaunchAttributionCaptured && telemetryDriver != null &&
+                    telemetryDriver.TryGetLaunchOptions(out var lateLaunchOpts) && lateLaunchOpts != null)
+                {
+                    CaptureLaunchAttribution(lateLaunchOpts, false);
+                }
+                return;
+            }
+
+            _hasExplicitInit = true;
+
+            if (options.AutoRefreshNetwork && !_networkRefreshed && telemetryDriver != null)
+            {
+                _networkRefreshed = true;
                 telemetryDriver.GetNetworkType(nt =>
                 {
                     if (!string.IsNullOrEmpty(nt)) _dynamicNetwork = nt;
@@ -184,7 +245,7 @@ namespace Gp.PublishSdk
                 InstallUnityErrorHook();
             }
 
-            if (options.AutoCaptureAttribution && telemetryDriver != null &&
+            if (options.AutoCaptureAttribution && !_coldLaunchAttributionCaptured && telemetryDriver != null &&
                 telemetryDriver.TryGetLaunchOptions(out var launchOpts) && launchOpts != null)
             {
                 CaptureLaunchAttribution(launchOpts, false);
@@ -254,7 +315,8 @@ namespace Gp.PublishSdk
             }
 
             var q = launchOptions.Query ?? new Dictionary<string, string>();
-            string scene = Clip(launchOptions.Scene, 32);
+            string rawScene = Clip(launchOptions.Scene, 32);
+            string scene = rawScene == "0" ? "" : rawScene;
             string refAppId = Clip(launchOptions.ReferrerAppId, 64);
 
             string gdtVid = FirstNonEmpty(q, "gdt_vid", "qz_gdt");
@@ -273,7 +335,8 @@ namespace Gp.PublishSdk
             if (string.IsNullOrEmpty(campaignId)) campaignId = wxAid;
             string adgroupId = FirstNonEmpty(q, "adgroup_id", "ad_group_id", "adset_id");
             string creativeId = FirstNonEmpty(q, "creative_id", "utm_content", "cid");
-            string utmSource = FirstNonEmpty(q, "utm_source", "channel", "source");
+            string rawUtmSource = FirstNonEmpty(q, "utm_source", "channel", "source");
+            string utmSource = IsSystemQueryNoise(rawUtmSource) ? "" : rawUtmSource;
             string utmMedium = FirstNonEmpty(q, "utm_medium");
             string fromGame = FirstNonEmpty(q, "from_game");
             string cpsId = FirstNonEmpty(q, "cps_id");
@@ -281,6 +344,7 @@ namespace Gp.PublishSdk
             string inviterId = FirstNonEmpty(q, "inviter_id", "from_uid", "share_uid", "inviter");
             string shareScene = FirstNonEmpty(q, "share_scene", "share_key");
 
+            bool hasMappedScene = TryResolveWeChatScene(scene, out string mappedGroup, out string mappedChannel);
             string provider = "organic";
             string channelGroup = "organic_other";
             string channel = !string.IsNullOrEmpty(scene) ? $"scene_{scene}" : "organic";
@@ -331,6 +395,14 @@ namespace Gp.PublishSdk
                 channel = !string.IsNullOrEmpty(shareScene) ? shareScene : "share";
                 matchSource = "share";
             }
+            else if (hasMappedScene && mappedGroup == "official_pool")
+            {
+                // 微信搜一搜/官方推广池/PC游戏中心常附带宿主内部 referrerInfo.appId，必须优先识别为 official_pool
+                channelGroup = mappedGroup;
+                channel = mappedChannel;
+                provider = mappedChannel;
+                matchSource = "scene";
+            }
             else if (!string.IsNullOrEmpty(refAppId))
             {
                 provider = "referrer_app";
@@ -338,7 +410,7 @@ namespace Gp.PublishSdk
                 channel = refAppId;
                 matchSource = "referrer_app";
             }
-            else if (TryResolveWeChatScene(scene, out string mappedGroup, out string mappedChannel))
+            else if (hasMappedScene)
             {
                 channelGroup = mappedGroup;
                 channel = mappedChannel;
@@ -350,6 +422,7 @@ namespace Gp.PublishSdk
             }
 
             if (!string.IsNullOrEmpty(scene)) _latestLaunchScene = scene;
+            if (!isReengagement) _coldLaunchAttributionCaptured = true;
             bool alreadyFirst = !string.IsNullOrEmpty(Storage.GetString(FirstTouchStorageKey));
             bool isFirstTouch = !isReengagement && !alreadyFirst;
             if (isFirstTouch) Storage.SetString(FirstTouchStorageKey, NowMs().ToString());
@@ -380,24 +453,37 @@ namespace Gp.PublishSdk
             Track("attribution_touchpoint", p);
         }
 
+        private static bool IsSystemQueryNoise(string val)
+        {
+            if (string.IsNullOrWhiteSpace(val)) return true;
+            return SystemQueryNoise.Contains(val.Trim());
+        }
+
         public static bool TryResolveWeChatScene(string scene, out string channelGroup, out string channel)
         {
             channelGroup = "organic_other";
             channel = "";
-            if (string.IsNullOrEmpty(scene)) return false;
-            switch (scene.Trim())
+            if (string.IsNullOrWhiteSpace(scene)) return false;
+            string s = scene.Trim();
+            if (s.StartsWith("scene_", StringComparison.OrdinalIgnoreCase)) s = s.Substring(6);
+            if (string.IsNullOrEmpty(s) || s == "0") return false;
+            switch (s)
             {
-                case "1005": case "1006": case "1027": case "1042": case "1053":
+                case "1005": case "1006": case "1027": case "1042": case "1053": case "1106":
                     channelGroup = "official_pool"; channel = "wx_search"; return true;
+                case "1055": case "1079": case "1400":
+                    channelGroup = "official_pool"; channel = "wx_game_center"; return true;
                 case "1187": case "1230":
                     channelGroup = "official_pool"; channel = "wx_game_circle"; return true;
-                case "1079": case "1117": case "1193": case "1228": case "1231": case "1256": case "1257":
+                case "1117": case "1145": case "1193": case "1228": case "1231": case "1232":
+                case "1256": case "1257": case "1271": case "1273": case "1274": case "1278":
+                case "1281": case "1295": case "1297": case "1428":
                     channelGroup = "official_pool"; channel = "wx_game_pool"; return true;
                 case "1176": case "1177": case "1200":
                     channelGroup = "creator_content"; channel = "wx_channels_live"; return true;
                 case "1175": case "1184": case "1194": case "1195": case "1201": case "1216":
                     channelGroup = "creator_content"; channel = "wx_channels_video"; return true;
-                case "1035": case "1058": case "1074": case "1082": case "1157": case "1158":
+                case "1020": case "1035": case "1058": case "1074": case "1082": case "1157": case "1158":
                     channelGroup = "creator_content"; channel = "wx_official_account"; return true;
                 case "1007":
                     channelGroup = "social_viral"; channel = "wx_share_single"; return true;
@@ -411,16 +497,28 @@ namespace Gp.PublishSdk
                     channelGroup = "cps_partner"; channel = "wx_app_jump"; return true;
                 case "1045": case "1046": case "1084":
                     channelGroup = "paid_ua"; channel = "wx_moments_ad"; return true;
+                case "1067":
+                    channelGroup = "paid_ua"; channel = "wx_oa_ad"; return true;
                 case "1095":
                     channelGroup = "paid_ua"; channel = "wx_ad_component"; return true;
                 case "1023":
                     channelGroup = "organic_other"; channel = "wx_desktop_revisit"; return true;
+                case "1030":
+                    channelGroup = "organic_other"; channel = "wx_test_entry"; return true;
                 case "1089": case "1103": case "1104": case "1131":
                     channelGroup = "organic_other"; channel = "wx_revisit_bar"; return true;
                 case "1011": case "1012": case "1013": case "1047": case "1048": case "1049":
                     channelGroup = "organic_other"; channel = "wx_wxacode"; return true;
                 case "1001":
                     channelGroup = "organic_other"; channel = "wx_discover_recent"; return true;
+                case "021043":
+                    channelGroup = "official_pool"; channel = "dy_search"; return true;
+                case "141043": case "261012": case "263042":
+                    channelGroup = "official_pool"; channel = "dy_game_center"; return true;
+                case "021020":
+                    channelGroup = "organic_other"; channel = "dy_desktop_revisit"; return true;
+                case "021036": case "022001":
+                    channelGroup = "organic_other"; channel = "dy_sidebar_revisit"; return true;
                 default:
                     return false;
             }
@@ -544,6 +642,21 @@ namespace Gp.PublishSdk
         public void TrackSessionStart(string entry = "main_boot", string cloudSyncStatus = "unknown")
         {
             _sessionStartMs = NowMs();
+            if (string.IsNullOrEmpty(_latestLaunchScene))
+            {
+                var drv = WxPlatformBridge.Driver as IWxTelemetryDriver;
+                if (drv != null && drv.TryGetLaunchOptions(out var lateOpts) && lateOpts != null)
+                {
+                    if (!_coldLaunchAttributionCaptured)
+                    {
+                        CaptureLaunchAttribution(lateOpts, false);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(lateOpts.Scene) && lateOpts.Scene.Trim() != "0")
+                    {
+                        _latestLaunchScene = Clip(lateOpts.Scene, 32);
+                    }
+                }
+            }
             var p = new Dictionary<string, object>
             {
                 ["entry"] = entry ?? "main_boot",
@@ -571,12 +684,21 @@ namespace Gp.PublishSdk
 
         public void TrackAppShow(long backgroundMs)
         {
+            TrackAppShow(backgroundMs, null);
+        }
+
+        public void TrackAppShow(long backgroundMs, PublishLaunchOptions launchOptions)
+        {
             _sessionStartMs = NowMs();
             Track("app_show", new Dictionary<string, object>
             {
                 ["from_background"] = true,
                 ["background_ms"] = Math.Max(0L, backgroundMs),
             });
+            if (launchOptions != null)
+            {
+                CaptureLaunchAttribution(launchOptions, true);
+            }
         }
 
         public void TrackBootMilestone(string stage, long elapsedMs = -1L, Dictionary<string, object> extra = null)

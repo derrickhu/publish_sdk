@@ -30,6 +30,8 @@ export interface PublishAnalyticsOptions {
   autoCaptureAttribution?: boolean;
   /** 是否自动刷新网络类型（默认 true） */
   autoRefreshNetwork?: boolean;
+  /** 可选事件采样率配置（key=event_name，value 为 0..1，如 { merge_success: 0.1 }） */
+  samplingRules?: Record<string, number>;
   device?: {
     brand?: string;
     model?: string;
@@ -96,9 +98,13 @@ const UNTHROTTLED_EVENTS = new Set([
   'session_end',
   'login',
   'attribution_touchpoint',
+  'attribution_resolved',
   'redeem_attribution',
   'cross_promo_expose',
   'cross_promo_click',
+  'level_start',
+  'level_clear',
+  'level_fail',
   'ad_entry_show',
   'ad_request',
   'ad_show',
@@ -126,26 +132,61 @@ function parseWeixinAdInfo(raw: string): { aid: string; traceId: string } {
   };
 }
 
+const SYSTEM_QUERY_NOISE = new Set([
+  'my_miniprogram',
+  'recent',
+  'sidebar',
+  'homepage',
+  'desktop',
+  'miniprogram',
+  'wx_miniprogram',
+  'default',
+  'unknown',
+  'none',
+  'organic',
+  'null',
+  'undefined',
+]);
+
+function isSystemQueryNoise(val: string): boolean {
+  if (!val) return true;
+  return SYSTEM_QUERY_NOISE.has(val.trim().toLowerCase());
+}
+
 export function resolveWeChatScene(scene: string): { channelGroup: string; channel: string } | null {
-  const s = cleanStr(scene, 32);
-  if (!s) return null;
+  const s = cleanStr(scene, 32).replace(/^scene_/i, '');
+  if (!s || s === '0') return null;
   switch (s) {
     case '1005':
     case '1006':
     case '1027':
     case '1042':
     case '1053':
+    case '1106':
       return { channelGroup: 'official_pool', channel: 'wx_search' };
+    case '1055':
+    case '1079':
+    case '1400':
+      return { channelGroup: 'official_pool', channel: 'wx_game_center' };
     case '1187':
     case '1230':
       return { channelGroup: 'official_pool', channel: 'wx_game_circle' };
-    case '1079':
     case '1117':
+    case '1145':
     case '1193':
     case '1228':
     case '1231':
+    case '1232':
     case '1256':
     case '1257':
+    case '1271':
+    case '1273':
+    case '1274':
+    case '1278':
+    case '1281':
+    case '1295':
+    case '1297':
+    case '1428':
       return { channelGroup: 'official_pool', channel: 'wx_game_pool' };
     case '1176':
     case '1177':
@@ -158,6 +199,7 @@ export function resolveWeChatScene(scene: string): { channelGroup: string; chann
     case '1201':
     case '1216':
       return { channelGroup: 'creator_content', channel: 'wx_channels_video' };
+    case '1020':
     case '1035':
     case '1058':
     case '1074':
@@ -183,10 +225,14 @@ export function resolveWeChatScene(scene: string): { channelGroup: string; chann
     case '1046':
     case '1084':
       return { channelGroup: 'paid_ua', channel: 'wx_moments_ad' };
+    case '1067':
+      return { channelGroup: 'paid_ua', channel: 'wx_oa_ad' };
     case '1095':
       return { channelGroup: 'paid_ua', channel: 'wx_ad_component' };
     case '1023':
       return { channelGroup: 'organic_other', channel: 'wx_desktop_revisit' };
+    case '1030':
+      return { channelGroup: 'organic_other', channel: 'wx_test_entry' };
     case '1089':
     case '1103':
     case '1104':
@@ -201,6 +247,17 @@ export function resolveWeChatScene(scene: string): { channelGroup: string; chann
       return { channelGroup: 'organic_other', channel: 'wx_wxacode' };
     case '1001':
       return { channelGroup: 'organic_other', channel: 'wx_discover_recent' };
+    case '021043':
+      return { channelGroup: 'official_pool', channel: 'dy_search' };
+    case '141043':
+    case '261012':
+    case '263042':
+      return { channelGroup: 'official_pool', channel: 'dy_game_center' };
+    case '021020':
+      return { channelGroup: 'organic_other', channel: 'dy_desktop_revisit' };
+    case '021036':
+    case '022001':
+      return { channelGroup: 'organic_other', channel: 'dy_sidebar_revisit' };
     default:
       return null;
   }
@@ -235,7 +292,8 @@ export function resolveAttributionFromLaunch(
   isFirstTouch: boolean,
 ): AttributionTouchpointInfo {
   const query = (launch && launch.query) || {};
-  const launchScene = cleanStr(launch?.scene, 32);
+  const rawLaunchScene = cleanStr(launch?.scene, 32);
+  const launchScene = rawLaunchScene === '0' ? '' : rawLaunchScene;
   const referrerAppId = cleanStr(launch?.referrerInfo?.appId, 64);
 
   const gdtVid = cleanStr(query.gdt_vid || query.qz_gdt, 128);
@@ -244,7 +302,8 @@ export function resolveAttributionFromLaunch(
   const campaignId = cleanStr(query.campaign_id || query.utm_campaign || query.aid || wxAdInfo.aid, 64);
   const adgroupId = cleanStr(query.adgroup_id || query.ad_group_id || query.adset_id, 64);
   const creativeId = cleanStr(query.creative_id || query.utm_content || query.cid, 64);
-  const utmSource = cleanStr(query.utm_source || query.channel || query.source, 64);
+  const rawUtmSource = cleanStr(query.utm_source || query.channel || query.source, 64);
+  const utmSource = isSystemQueryNoise(rawUtmSource) ? '' : rawUtmSource;
   const utmMedium = cleanStr(query.utm_medium, 64);
   const fromGame = cleanStr(query.from_game, 64);
   const cpsId = cleanStr(query.cps_id, 64);
@@ -252,6 +311,7 @@ export function resolveAttributionFromLaunch(
   const inviterId = cleanStr(query.inviter_id || query.from_uid || query.share_uid || query.inviter, 128);
   const shareScene = cleanStr(query.share_scene || query.share_key, 64);
 
+  const mappedScene = launchScene ? resolveWeChatScene(launchScene) : null;
   let provider = 'organic';
   let channelGroup = 'organic_other';
   let channel = launchScene ? `scene_${launchScene}` : 'organic';
@@ -287,20 +347,23 @@ export function resolveAttributionFromLaunch(
     channelGroup = 'social_viral';
     channel = shareScene || 'share';
     matchSource = 'share';
+  } else if (mappedScene && mappedScene.channelGroup === 'official_pool') {
+    // 微信搜一搜/官方推广池/PC游戏中心常附带宿主内部 referrerInfo.appId，必须优先识别为 official_pool 而非 cps_partner
+    channelGroup = mappedScene.channelGroup;
+    channel = mappedScene.channel;
+    provider = mappedScene.channel;
+    matchSource = 'scene';
   } else if (referrerAppId) {
     provider = 'referrer_app';
     channelGroup = 'cps_partner';
     channel = referrerAppId;
     matchSource = 'referrer_app';
-  } else if (launchScene) {
-    const mapped = resolveWeChatScene(launchScene);
-    if (mapped) {
-      channelGroup = mapped.channelGroup;
-      channel = mapped.channel;
-      if (mapped.channelGroup !== 'organic_other') {
-        provider = mapped.channel;
-        matchSource = 'scene';
-      }
+  } else if (mappedScene) {
+    channelGroup = mappedScene.channelGroup;
+    channel = mappedScene.channel;
+    if (mappedScene.channelGroup !== 'organic_other') {
+      provider = mappedScene.channel;
+      matchSource = 'scene';
     }
   }
 
@@ -338,9 +401,12 @@ export class PublishAnalyticsClient {
   private resolvedVersion = '1.0.0';
   private resolvedEnv: AnalyticsEnv = 'local';
   private latestLaunchScene = '';
+  private coldLaunchCaptured = false;
+  private samplingRules: Record<string, number> = {};
   private dynamicNetwork = '';
   private cachedAutoDevice = collectMiniGameDeviceInfo();
   private abGroups: Record<string, string> = {};
+  private commonParams: Record<string, unknown> = {};
   private configVersion = '';
   private reportedTutorialSteps = new Set<string>();
   private reportedBootStages = new Set<string>();
@@ -382,6 +448,10 @@ export class PublishAnalyticsClient {
     this.reportedBootStages.clear();
     this.sessionErrorCount = 0;
     this.burstCounts.clear();
+    this.latestLaunchScene = '';
+    this.coldLaunchCaptured = false;
+    this.commonParams = {};
+    this.samplingRules = { ...(opts.samplingRules || {}) };
     this.dynamicNetwork = opts.device?.network && opts.device.network !== 'unknown' ? opts.device.network : '';
 
     this.restoreQueues();
@@ -416,6 +486,27 @@ export class PublishAnalyticsClient {
     this.abGroups = { ...(groups || {}) };
   }
 
+  setCommonParams(params: Record<string, unknown>): void {
+    this.commonParams = { ...this.commonParams, ...(params || {}) };
+  }
+
+  destroy(): void {
+    this.opts = null;
+    this.http = null;
+    this.userId = '';
+    this.sessionSeq = 0;
+    this.commonParams = {};
+    this.samplingRules = {};
+    this.abGroups = {};
+    this.latestLaunchScene = '';
+    this.coldLaunchCaptured = false;
+    this.reportedTutorialSteps.clear();
+    this.reportedBootStages.clear();
+    this.burstCounts.clear();
+    this.queue = [];
+    this.flushing = false;
+  }
+
   setConfigVersion(version: string): void {
     this.configVersion = cleanStr(version, 64);
   }
@@ -423,6 +514,13 @@ export class PublishAnalyticsClient {
   setUserId(userId: string, opts?: { trackLogin?: boolean }): void {
     const prev = this.userId;
     this.userId = userId || '';
+    if (this.userId) {
+      for (let i = 0; i < this.queue.length; i += 1) {
+        if (!this.queue[i].user_id) {
+          this.queue[i].user_id = this.userId;
+        }
+      }
+    }
     if (this.userId && !prev && opts?.trackLogin !== false) {
       this.track('login', { from_anonymous: true });
     }
@@ -445,6 +543,9 @@ export class PublishAnalyticsClient {
     const info = resolveAttributionFromLaunch(launch, isFirstTouch);
     if (info.launch_scene) {
       this.latestLaunchScene = info.launch_scene;
+    }
+    if (!isReengagement) {
+      this.coldLaunchCaptured = true;
     }
     if (isFirstTouch) {
       this.opts.storage.set(FIRST_TOUCH_KEY, String(Date.now()));
@@ -478,9 +579,10 @@ export class PublishAnalyticsClient {
 
   track(eventName: string, params: Record<string, unknown> = {}): void {
     if (!this.opts || !eventName) return;
+    if (!this.allowSample(eventName)) return;
     if (!this.allowBurst(eventName)) return;
 
-    const mergedParams: Record<string, unknown> = { ...params };
+    const mergedParams: Record<string, unknown> = { ...this.commonParams, ...params };
     if (this.resolvedEnv && mergedParams._env === undefined) {
       mergedParams._env = this.resolvedEnv;
     }
@@ -532,14 +634,32 @@ export class PublishAnalyticsClient {
     this.queue.push(env);
   }
 
-  trackSessionStart(entry = 'main_boot', cloudSyncStatus = 'unknown'): void {
+  trackSessionStart(
+    entry = 'main_boot',
+    cloudSyncStatus = 'unknown',
+    extra: Record<string, unknown> = {},
+  ): void {
     this.sessionStartTs = Date.now();
+    if (!this.latestLaunchScene && this.opts?.autoCaptureAttribution !== false) {
+      const launch = readMiniGameLaunchOptions();
+      if (launch) {
+        if (!this.coldLaunchCaptured) {
+          this.captureLaunchAttribution(launch, false);
+        } else {
+          const resolved = resolveAttributionFromLaunch(launch, false);
+          if (resolved.launch_scene) this.latestLaunchScene = resolved.launch_scene;
+        }
+      }
+    }
     const params: Record<string, unknown> = {
+      ...extra,
       entry,
       with_user_id: Boolean(this.userId),
       cloud_sync_status: cloudSyncStatus,
     };
-    if (this.latestLaunchScene) params.launch_scene = this.latestLaunchScene;
+    if (this.latestLaunchScene && !params.launch_scene) {
+      params.launch_scene = this.latestLaunchScene;
+    }
     this.track('session_start', params);
   }
 
@@ -801,6 +921,14 @@ export class PublishAnalyticsClient {
       return;
     }
     this.opts.storage.set(PENDING_KEY, JSON.stringify(this.queue));
+  }
+
+  private allowSample(eventName: string): boolean {
+    if (UNTHROTTLED_EVENTS.has(eventName)) return true;
+    const rate = this.samplingRules[eventName];
+    if (typeof rate !== 'number' || !Number.isFinite(rate) || rate >= 1) return true;
+    if (rate <= 0) return false;
+    return Math.random() < rate;
   }
 
   private allowBurst(eventName: string): boolean {
